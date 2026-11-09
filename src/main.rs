@@ -1,6 +1,7 @@
 mod aws;
 mod documentdb;
 mod legacy;
+mod query_text;
 mod requests;
 mod sessions;
 mod tunnel;
@@ -1353,11 +1354,10 @@ fn parse_filter_str(s: &str) -> Result<Document, String> {
     if s.is_empty() || s == "{}" {
         return Ok(doc! {});
     }
-    let json_val: JsonValue =
-        serde_json::from_str(s).map_err(|e| format!("Invalid filter JSON: {}", e))?;
+    let json_val = query_text::parse_relaxed(s).map_err(|e| format!("Invalid filter: {}", e))?;
     match query_value_to_bson(&json_val) {
         Bson::Document(doc) => Ok(doc),
-        _ => Err("Filter must be a JSON object".to_string()),
+        _ => Err("Filter must be a query document, e.g. { status: 'active' }".to_string()),
     }
 }
 
@@ -1367,8 +1367,7 @@ fn parse_pipeline_str(s: &str) -> Result<Vec<Document>, String> {
     if s.is_empty() {
         return Ok(vec![]);
     }
-    let json_val: JsonValue =
-        serde_json::from_str(s).map_err(|e| format!("Invalid pipeline JSON: {}", e))?;
+    let json_val = query_text::parse_relaxed(s).map_err(|e| format!("Invalid pipeline: {}", e))?;
     match json_val {
         JsonValue::Array(arr) => arr
             .iter()
@@ -2699,6 +2698,18 @@ mod tests {
     }
 
     #[test]
+    fn shell_find_filters_accept_the_relaxed_syntax() {
+        let parsed = parse_shell_query("db.plans.find({ status: 'active' })")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            parse_arg_as_doc(parsed.args.first()).unwrap(),
+            doc! { "status": "active" }
+        );
+    }
+
+    #[test]
     fn a_plain_object_with_dollar_free_keys_stays_a_document() {
         let value = json!({ "a": 1, "b": { "c": "d" } });
 
@@ -3486,6 +3497,7 @@ mod tests {
             "select",
             &[
                 "db.users.find()",
+                "db.users.find({ status: 'active' })",
                 "db.users.find({\"age\": {\"$gt\": 18}}, {\"name\": 1}).sort({\"age\": -1}).limit(5);",
                 "// who is active\ndb.users.find({\"active\": true})",
                 "db.users.findOne({\"note\": \"$out\"})",
@@ -3596,7 +3608,7 @@ mod tests {
                 "",
                 "// only a comment",
                 "db.users.find({}); db.users.drop()",
-                "db.users.find({a: 1})",
+                "db.users.find({a: })",
                 "db.users.find([])",
                 "db.users.find({}",
                 "db.users.aggregate({})",
