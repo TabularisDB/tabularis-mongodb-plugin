@@ -1355,7 +1355,7 @@ fn parse_filter_str(s: &str) -> Result<Document, String> {
     }
     let json_val: JsonValue =
         serde_json::from_str(s).map_err(|e| format!("Invalid filter JSON: {}", e))?;
-    match json_to_bson(&json_val) {
+    match query_value_to_bson(&json_val) {
         Bson::Document(doc) => Ok(doc),
         _ => Err("Filter must be a JSON object".to_string()),
     }
@@ -1372,7 +1372,7 @@ fn parse_pipeline_str(s: &str) -> Result<Vec<Document>, String> {
     match json_val {
         JsonValue::Array(arr) => arr
             .iter()
-            .map(|item| match json_to_bson(item) {
+            .map(|item| match query_value_to_bson(item) {
                 Bson::Document(doc) => Ok(doc),
                 _ => Err("Pipeline stage must be a JSON object".to_string()),
             })
@@ -2492,6 +2492,34 @@ fn json_to_bson(val: &JsonValue) -> Bson {
     }
 }
 
+/// Reads an Extended JSON wrapper (`{"$oid": ...}`, `{"$date": ...}`, `{"$uuid": ...}`...)
+/// back into the BSON value it stands for. Plain objects return `None`.
+fn extended_json_to_bson(obj: &serde_json::Map<String, JsonValue>) -> Option<Bson> {
+    if !obj.keys().any(|key| key.starts_with('$')) {
+        return None;
+    }
+    match Bson::try_from(JsonValue::Object(obj.clone())) {
+        Ok(Bson::Document(_)) | Err(_) => None,
+        Ok(value) => Some(value),
+    }
+}
+
+/// Converts a value written in a query to BSON. Unlike [`json_to_bson`], which
+/// reads the values the host sends for a record, it understands Extended JSON.
+fn query_value_to_bson(val: &JsonValue) -> Bson {
+    match val {
+        JsonValue::Array(arr) => Bson::Array(arr.iter().map(query_value_to_bson).collect()),
+        JsonValue::Object(obj) => extended_json_to_bson(obj).unwrap_or_else(|| {
+            Bson::Document(
+                obj.iter()
+                    .map(|(k, v)| (k.clone(), query_value_to_bson(v)))
+                    .collect(),
+            )
+        }),
+        scalar => json_to_bson(scalar),
+    }
+}
+
 /// Converts a JSON `_id` value to a BSON value, trying ObjectId first.
 fn parse_bson_id(val: &JsonValue) -> Bson {
     if let JsonValue::String(s) = val {
@@ -2649,6 +2677,32 @@ mod tests {
             parse_sql_from_clause("SELECT * FROM plans"),
             Some("plans".to_string())
         );
+    }
+
+    #[test]
+    fn extended_json_values_in_a_query_become_bson() {
+        let uuid = bson::Uuid::parse_str("00f5cca7-0987-4c5f-87d4-5671e95697c8").unwrap();
+        let oid = bson::oid::ObjectId::parse_str("65f0c0ffee0123456789abcd").unwrap();
+        let date = bson::DateTime::from_millis(1_777_068_224_845);
+
+        assert_eq!(
+            parse_filter_str(
+                r#"{
+                    "_id": {"$oid": "65f0c0ffee0123456789abcd"},
+                    "owners": {"$in": [{"$uuid": "00f5cca7-0987-4c5f-87d4-5671e95697c8"}]},
+                    "at": {"$gt": {"$date": "2026-04-24T22:03:44.845Z"}}
+                }"#
+            )
+            .unwrap(),
+            doc! { "_id": oid, "owners": { "$in": [uuid] }, "at": { "$gt": date } }
+        );
+    }
+
+    #[test]
+    fn a_plain_object_with_dollar_free_keys_stays_a_document() {
+        let value = json!({ "a": 1, "b": { "c": "d" } });
+
+        assert!(matches!(query_value_to_bson(&value), Bson::Document(_)));
     }
 
     #[test]
