@@ -5,6 +5,8 @@ use serde_json::{json, Value as JsonValue};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
 
+mod query_text;
+
 /// Documents inspected when inferring the shape of a collection.
 const SAMPLE_SIZE: i64 = 100;
 
@@ -1086,11 +1088,10 @@ fn parse_filter_str(s: &str) -> Result<Document, String> {
     if s.is_empty() || s == "{}" {
         return Ok(doc! {});
     }
-    let json_val: JsonValue =
-        serde_json::from_str(s).map_err(|e| format!("Invalid filter JSON: {}", e))?;
+    let json_val = query_text::parse_relaxed(s).map_err(|e| format!("Invalid filter: {}", e))?;
     match json_to_bson(&json_val) {
         Bson::Document(doc) => Ok(doc),
-        _ => Err("Filter must be a JSON object".to_string()),
+        _ => Err("Filter must be a query document, e.g. { status: 'active' }".to_string()),
     }
 }
 
@@ -1100,8 +1101,7 @@ fn parse_pipeline_str(s: &str) -> Result<Vec<Document>, String> {
     if s.is_empty() {
         return Ok(vec![]);
     }
-    let json_val: JsonValue =
-        serde_json::from_str(s).map_err(|e| format!("Invalid pipeline JSON: {}", e))?;
+    let json_val = query_text::parse_relaxed(s).map_err(|e| format!("Invalid pipeline: {}", e))?;
     match json_val {
         JsonValue::Array(arr) => arr
             .iter()
@@ -1155,6 +1155,70 @@ fn parse_sql_from_clause(query: &str) -> Option<String> {
         None
     } else {
         Some(name.to_string())
+    }
+}
+
+/// A `SELECT * FROM collection [WHERE ...] [ORDER BY ...]` statement, as the host builds
+/// it for a table tab. The filter and sort are query documents, not SQL conditions:
+/// `WHERE { status: 'active' } ORDER BY { _id: -1 }`.
+struct SqlSelect {
+    collection: String,
+    filter: Option<String>,
+    sort: Option<String>,
+}
+
+fn parse_sql_select(query: &str) -> Option<SqlSelect> {
+    let query = query.trim().trim_end_matches(';');
+    let from_pos = query.to_ascii_uppercase().find(" FROM ")?;
+    let rest = query[from_pos + 6..].trim_start();
+
+    // The host quotes identifiers (`"plans"`, backticks); a quoted name may hold spaces.
+    let (collection, after) = match rest.chars().next()? {
+        quote @ ('"' | '`' | '\'') => {
+            let inner = &rest[1..];
+            let close = inner.find(quote)?;
+            (inner[..close].to_string(), &inner[close + 1..])
+        }
+        _ => {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            (rest[..end].to_string(), &rest[end..])
+        }
+    };
+    if collection.is_empty() {
+        return None;
+    }
+
+    let clauses = query_text::split_sql_clauses(after);
+    Some(SqlSelect {
+        collection,
+        filter: clauses.filter,
+        sort: clauses.sort,
+    })
+}
+
+/// The inner statement of the row-count wrapper the host builds for "load row count":
+/// `SELECT COUNT(*) FROM (<statement>) as count_wrapper`.
+fn unwrap_count_wrapper(query: &str) -> Option<&str> {
+    let query = query.trim().trim_end_matches(';').trim_end();
+    let upper = query.to_ascii_uppercase();
+    let head = "SELECT COUNT(*) FROM (";
+    let tail = ") AS COUNT_WRAPPER";
+    if !upper.starts_with(head) || !upper.ends_with(tail) {
+        return None;
+    }
+    Some(query[head.len()..query.len() - tail.len()].trim())
+}
+
+/// Parses the text of a filter or sort field into a query document.
+fn parse_query_document(text: &str, what: &str, example: &str) -> Result<Document, String> {
+    let value = query_text::parse_relaxed(text).map_err(|e| {
+        format!("Invalid {what}: {e}. Write it as a query document, e.g. {example}")
+    })?;
+    match json_to_bson(&value) {
+        Bson::Document(doc) => Ok(doc),
+        _ => Err(format!(
+            "The {what} must be a query document, e.g. {example}"
+        )),
     }
 }
 
@@ -1332,13 +1396,45 @@ async fn execute_query(
         return dispatch_shell_query(client, db_name, parsed, limit, page).await;
     }
 
-    if let Some(collection_name) = parse_sql_from_clause(q) {
+    if let Some(inner) = unwrap_count_wrapper(q) {
+        let select =
+            parse_sql_select(inner).ok_or_else(|| "Cannot count this query".to_string())?;
+        let filter = match select.filter.as_deref() {
+            Some(text) => parse_query_document(text, "filter", "{ status: 'active' }")?,
+            None => doc! {},
+        };
+        let collection: mongodb::Collection<Document> =
+            client.database(db_name).collection(&select.collection);
+        let count = collection
+            .count_documents(filter)
+            .await
+            .map_err(safe_mongo_error)?;
+        return Ok(json!({
+            "columns": ["count"],
+            "rows": [[count]],
+            "affected_rows": 0,
+            "truncated": false,
+            "has_more": false,
+            "pagination": null,
+        }));
+    }
+
+    if let Some(select) = parse_sql_select(q) {
+        let filter = match select.filter.as_deref() {
+            Some(text) => parse_query_document(text, "filter", "{ status: 'active' }")?,
+            None => doc! {},
+        };
+        let sort = match select.sort.as_deref() {
+            Some(text) => Some(parse_query_document(text, "sort", "{ _id: -1 }")?),
+            None => None,
+        };
         return execute_find(
             client,
             db_name,
-            &collection_name,
-            doc! {},
+            &select.collection,
+            filter,
             None,
+            sort,
             limit,
             page,
         )
@@ -1369,11 +1465,11 @@ async fn dispatch_shell_query(
             } else {
                 None
             };
-            execute_find(client, db_name, coll, filter, projection, limit, page).await
+            execute_find(client, db_name, coll, filter, projection, None, limit, page).await
         }
         "findOne" => {
             let filter = parse_arg_as_doc(args.first())?;
-            execute_find(client, db_name, coll, filter, None, Some(1), 1).await
+            execute_find(client, db_name, coll, filter, None, None, Some(1), 1).await
         }
         "aggregate" => {
             let pipeline = parse_arg_as_pipeline(args.first())?;
@@ -1538,6 +1634,7 @@ async fn execute_find(
     collection_name: &str,
     filter: Document,
     projection: Option<Document>,
+    sort: Option<Document>,
     limit: Option<u32>,
     page: u32,
 ) -> Result<JsonValue, String> {
@@ -1555,6 +1652,7 @@ async fn execute_find(
     if let Some(proj) = projection {
         options.projection = Some(proj);
     }
+    options.sort = sort;
 
     let mut cursor = collection
         .find(filter)
@@ -1817,9 +1915,13 @@ fn bson_type_name(bson: &Bson) -> &'static str {
 }
 
 /// Converts a BSON value to a JSON value for transport.
+///
+/// Types JSON cannot express (ObjectId, dates, UUIDs, binary, decimals,
+/// timestamps, regular expressions) are sent as MongoDB Extended JSON v2
+/// (relaxed), e.g. `{"$oid": "..."}`, so the host can tell them from plain
+/// strings and numbers. UUIDs (binary subtype 4) use the `$uuid` form.
 fn bson_to_json(bson: &Bson) -> JsonValue {
     match bson {
-        Bson::Double(f) => json!(f),
         Bson::String(s) => json!(s),
         Bson::Array(arr) => JsonValue::Array(arr.iter().map(bson_to_json).collect()),
         Bson::Document(doc) => {
@@ -1831,18 +1933,27 @@ fn bson_to_json(bson: &Bson) -> JsonValue {
         }
         Bson::Boolean(b) => json!(b),
         Bson::Null => JsonValue::Null,
-        Bson::RegularExpression(re) => json!(format!("/{}/{}", re.pattern, re.options)),
-        Bson::JavaScriptCode(code) => json!(code),
         Bson::Int32(i) => json!(i),
         Bson::Int64(i) => json!(i),
-        Bson::Timestamp(ts) => json!(ts.time),
-        Bson::Binary(b) => json!(format!("Binary({} bytes)", b.bytes.len())),
-        Bson::ObjectId(oid) => json!(oid.to_hex()),
-        Bson::DateTime(dt) => json!(dt.timestamp_millis()),
-        Bson::Symbol(s) => json!(s),
-        Bson::Decimal128(d) => json!(d.to_string()),
-        Bson::Undefined | Bson::MinKey | Bson::MaxKey => JsonValue::Null,
-        _ => json!(bson.to_string()),
+        Bson::Binary(binary) if binary.subtype == bson::spec::BinarySubtype::Uuid => {
+            match binary.to_uuid() {
+                Ok(uuid) => json!({ "$uuid": uuid.to_string() }),
+                Err(_) => bson.clone().into_relaxed_extjson(),
+            }
+        }
+        other => other.clone().into_relaxed_extjson(),
+    }
+}
+
+/// Reads an Extended JSON wrapper (`{"$oid": ...}`, `{"$date": ...}`, `{"$uuid": ...}`...)
+/// back into the BSON value it stands for. Plain objects return `None`.
+fn extended_json_to_bson(obj: &serde_json::Map<String, JsonValue>) -> Option<Bson> {
+    if !obj.keys().any(|key| key.starts_with('$')) {
+        return None;
+    }
+    match Bson::try_from(JsonValue::Object(obj.clone())) {
+        Ok(Bson::Document(_)) | Err(_) => None,
+        Ok(value) => Some(value),
     }
 }
 
@@ -1863,6 +1974,9 @@ fn json_to_bson(val: &JsonValue) -> Bson {
         JsonValue::String(s) => Bson::String(s.clone()),
         JsonValue::Array(arr) => Bson::Array(arr.iter().map(json_to_bson).collect()),
         JsonValue::Object(obj) => {
+            if let Some(value) = extended_json_to_bson(obj) {
+                return value;
+            }
             let doc: Document = obj
                 .iter()
                 .map(|(k, v)| (k.clone(), json_to_bson(v)))
@@ -1950,11 +2064,13 @@ fn coerce_to_field_type(new_val: &JsonValue, current: Option<&Bson>) -> Result<B
             "false" | "0" => Ok(Bson::Boolean(false)),
             _ => Err(invalid("Boolean")),
         },
-        Bson::DateTime(_) => text
-            .trim()
-            .parse::<i64>()
-            .map(|millis| Bson::DateTime(bson::DateTime::from_millis(millis)))
-            .map_err(|_| invalid("Date")),
+        // Dates are shown as ISO 8601 text; epoch milliseconds are still accepted.
+        Bson::DateTime(_) => match text.trim().parse::<i64>() {
+            Ok(millis) => Ok(Bson::DateTime(bson::DateTime::from_millis(millis))),
+            Err(_) => bson::DateTime::parse_rfc3339_str(text.trim())
+                .map(Bson::DateTime)
+                .map_err(|_| invalid("Date")),
+        },
         Bson::Decimal128(_) => text
             .trim()
             .parse::<bson::Decimal128>()
@@ -2029,6 +2145,211 @@ mod tests {
             parse_sql_from_clause("SELECT * FROM plans"),
             Some("plans".to_string())
         );
+    }
+
+    #[test]
+    fn select_from_the_host_carries_filter_and_sort_documents() {
+        let select = parse_sql_select(
+            r#"SELECT * FROM "commercial_product_v10" WHERE { status: 'active' } ORDER BY { _id: -1 } LIMIT 100"#,
+        )
+        .unwrap();
+
+        assert_eq!(select.collection, "commercial_product_v10");
+        assert_eq!(select.filter.as_deref(), Some("{ status: 'active' }"));
+        assert_eq!(select.sort.as_deref(), Some("{ _id: -1 }"));
+    }
+
+    #[test]
+    fn select_without_clauses_has_no_filter_or_sort() {
+        let select = parse_sql_select("SELECT * FROM `plans` LIMIT 10").unwrap();
+
+        assert_eq!(select.collection, "plans");
+        assert_eq!(select.filter, None);
+        assert_eq!(select.sort, None);
+    }
+
+    #[test]
+    fn select_accepts_unquoted_and_spaced_collection_names() {
+        assert_eq!(
+            parse_sql_select("select * from plans").unwrap().collection,
+            "plans"
+        );
+        assert_eq!(
+            parse_sql_select("SELECT * FROM \"my plans\" WHERE { a: 1 }")
+                .unwrap()
+                .collection,
+            "my plans"
+        );
+    }
+
+    #[test]
+    fn the_host_row_count_wrapper_is_unwrapped() {
+        let inner = unwrap_count_wrapper(
+            "SELECT COUNT(*) FROM (SELECT * FROM \"plans\" WHERE { a: 1 }) as count_wrapper",
+        )
+        .unwrap();
+
+        assert_eq!(inner, "SELECT * FROM \"plans\" WHERE { a: 1 }");
+        assert!(unwrap_count_wrapper("SELECT * FROM plans").is_none());
+    }
+
+    #[test]
+    fn non_select_text_is_not_a_select() {
+        assert!(parse_sql_select("db.plans.find({})").is_none());
+        assert!(parse_sql_select("SELECT * FROM ").is_none());
+    }
+
+    #[test]
+    fn query_documents_accept_the_shell_syntax() {
+        let doc = parse_query_document(
+            "{ status: 'active', _id: UUID('00f5cca7-0987-4c5f-87d4-5671e95697c8') }",
+            "filter",
+            "{ status: 'active' }",
+        )
+        .unwrap();
+        let uuid = bson::Uuid::parse_str("00f5cca7-0987-4c5f-87d4-5671e95697c8").unwrap();
+
+        assert_eq!(doc, bson::doc! { "status": "active", "_id": uuid });
+    }
+
+    #[test]
+    fn a_sort_document_keeps_its_key_order() {
+        let doc = parse_query_document("{ b: -1, a: 1 }", "sort", "{ _id: -1 }").unwrap();
+
+        assert_eq!(doc.keys().collect::<Vec<_>>(), ["b", "a"]);
+    }
+
+    #[test]
+    fn sql_style_conditions_are_rejected_with_a_hint_not_ignored() {
+        let error = parse_query_document("status = 'active'", "filter", "{ status: 'active' }")
+            .unwrap_err();
+
+        assert!(error.starts_with("Invalid filter:"), "{error}");
+        assert!(error.contains("e.g. { status: 'active' }"), "{error}");
+    }
+
+    #[test]
+    fn a_non_object_filter_is_rejected() {
+        let error = parse_query_document("[1, 2]", "filter", "{ status: 'active' }").unwrap_err();
+
+        assert!(error.contains("must be a query document"), "{error}");
+    }
+
+    #[test]
+    fn shell_find_filters_accept_the_same_relaxed_syntax() {
+        let parsed = parse_shell_query("db.plans.find({ status: 'active' })").unwrap();
+
+        assert_eq!(
+            parse_arg_as_doc(parsed.args.first()).unwrap(),
+            bson::doc! { "status": "active" }
+        );
+    }
+
+    #[test]
+    fn uuid_binary_is_sent_as_an_extended_json_uuid() {
+        let uuid = bson::Uuid::parse_str("00f5cca7-0987-4c5f-87d4-5671e95697c8").unwrap();
+
+        assert_eq!(
+            bson_to_json(&Bson::from(uuid)),
+            json!({ "$uuid": "00f5cca7-0987-4c5f-87d4-5671e95697c8" })
+        );
+    }
+
+    #[test]
+    fn other_binary_keeps_its_subtype_and_content() {
+        let binary = Bson::Binary(bson::Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: vec![1, 2, 3],
+        });
+
+        assert_eq!(
+            bson_to_json(&binary),
+            json!({ "$binary": { "base64": "AQID", "subType": "00" } })
+        );
+    }
+
+    #[test]
+    fn object_id_and_date_are_tagged_not_flattened() {
+        let oid = bson::oid::ObjectId::parse_str("65f0c0ffee0123456789abcd").unwrap();
+        let date = bson::DateTime::from_millis(1_777_068_224_845);
+
+        assert_eq!(
+            bson_to_json(&Bson::ObjectId(oid)),
+            json!({ "$oid": "65f0c0ffee0123456789abcd" })
+        );
+        assert_eq!(
+            bson_to_json(&Bson::DateTime(date)),
+            json!({ "$date": "2026-04-24T22:03:44.845Z" })
+        );
+    }
+
+    #[test]
+    fn nested_values_are_tagged_at_any_depth() {
+        let uuid = bson::Uuid::parse_str("00f5cca7-0987-4c5f-87d4-5671e95697c8").unwrap();
+        let doc = bson::doc! { "owners": [ { "id": uuid } ], "n": 3_i32, "s": "x" };
+
+        assert_eq!(
+            bson_to_json(&Bson::Document(doc)),
+            json!({
+                "owners": [ { "id": { "$uuid": "00f5cca7-0987-4c5f-87d4-5671e95697c8" } } ],
+                "n": 3,
+                "s": "x"
+            })
+        );
+    }
+
+    #[test]
+    fn scalars_that_json_can_express_stay_plain() {
+        assert_eq!(bson_to_json(&Bson::Int64(7)), json!(7));
+        assert_eq!(bson_to_json(&Bson::Double(1.5)), json!(1.5));
+        assert_eq!(bson_to_json(&Bson::Boolean(true)), json!(true));
+        assert_eq!(bson_to_json(&Bson::Null), JsonValue::Null);
+    }
+
+    #[test]
+    fn tagged_values_round_trip_back_to_bson() {
+        let uuid = bson::Uuid::parse_str("00f5cca7-0987-4c5f-87d4-5671e95697c8").unwrap();
+        let oid = bson::oid::ObjectId::parse_str("65f0c0ffee0123456789abcd").unwrap();
+        let date = bson::DateTime::from_millis(1_777_068_224_845);
+
+        for original in [Bson::from(uuid), Bson::ObjectId(oid), Bson::DateTime(date)] {
+            assert_eq!(json_to_bson(&bson_to_json(&original)), original);
+        }
+    }
+
+    #[test]
+    fn a_plain_object_with_dollar_free_keys_stays_a_document() {
+        let value = json!({ "a": 1, "b": { "c": "d" } });
+
+        assert!(matches!(json_to_bson(&value), Bson::Document(_)));
+    }
+
+    #[test]
+    fn pk_filter_accepts_a_tagged_uuid_id() {
+        let params = json!({
+            "pk_map": { "_id": { "$uuid": "00f5cca7-0987-4c5f-87d4-5671e95697c8" } }
+        });
+        let uuid = bson::Uuid::parse_str("00f5cca7-0987-4c5f-87d4-5671e95697c8").unwrap();
+
+        assert_eq!(
+            build_pk_filter(&params).unwrap(),
+            bson::doc! { "_id": uuid }
+        );
+    }
+
+    #[test]
+    fn date_edits_accept_iso_text_and_epoch_millis() {
+        let current = Bson::DateTime(bson::DateTime::from_millis(0));
+
+        assert_eq!(
+            coerce_to_field_type(&json!("2026-04-24T22:03:44.845Z"), Some(&current)).unwrap(),
+            Bson::DateTime(bson::DateTime::from_millis(1_777_068_224_845))
+        );
+        assert_eq!(
+            coerce_to_field_type(&json!("1000"), Some(&current)).unwrap(),
+            Bson::DateTime(bson::DateTime::from_millis(1000))
+        );
+        assert!(coerce_to_field_type(&json!("yesterday"), Some(&current)).is_err());
     }
 
     #[test]
