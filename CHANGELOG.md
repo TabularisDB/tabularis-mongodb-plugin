@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.2] - 2026-12-08
+
+### Bug Fixes
+
+- *(deps)* Ship patched Rust dependencies (#19) by @debba in [#19](https://github.com/TabularisDB/tabularis-mongodb-plugin/pull/19)
+
+### Features
+
+- Route MongoDB connections through the host SSH SOCKS5 proxy (#13) by @vinimcorrea in [#13](https://github.com/TabularisDB/tabularis-mongodb-plugin/pull/13)
 ## [0.2.1] - 2026-10-25
 
 ### Bug Fixes
