@@ -1,3 +1,5 @@
+mod sessions;
+
 use bson::{doc, Bson, Document};
 use futures::StreamExt;
 use mongodb::{options::FindOptions, Client};
@@ -74,6 +76,19 @@ fn main() {
                 send_error(&mut stdout, id, -32602, &error);
                 continue;
             }
+        };
+
+        let pending_op_id = match method.as_str() {
+            "cancel_server_session" | "terminate_server_session" => {
+                match sessions::extract_op_id_param(params) {
+                    Ok(op_id) => Some(op_id),
+                    Err(error) => {
+                        send_error(&mut stdout, id, -32602, &error);
+                        continue;
+                    }
+                }
+            }
+            _ => None,
         };
 
         let client = match get_or_create_client(&rt, &mut clients, &uri) {
@@ -316,6 +331,17 @@ fn main() {
                     -32601,
                     "MongoDB does not support foreign key constraints",
                 );
+            }
+            "list_server_sessions" => match rt.block_on(sessions::list_server_sessions(client)) {
+                Ok(v) => send_success(&mut stdout, id, v),
+                Err(e) => send_error(&mut stdout, id, -32025, &e),
+            },
+            "cancel_server_session" | "terminate_server_session" => {
+                let op_id = pending_op_id.expect("validated before connecting");
+                match rt.block_on(sessions::kill_server_session(client, &op_id)) {
+                    Ok(v) => send_success(&mut stdout, id, v),
+                    Err(e) => send_error(&mut stdout, id, -32026, &e),
+                }
             }
             _ => {
                 // The host only sees the message, and falls back to its own
