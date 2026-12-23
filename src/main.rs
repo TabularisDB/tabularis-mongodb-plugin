@@ -51,6 +51,13 @@ fn main() {
         let params = &req["params"];
         let conn_params = &params["params"];
 
+        // Answered from the text alone: classifying needs no connection.
+        if method == "classify_query" {
+            let query = params.get("query").and_then(|q| q.as_str()).unwrap_or("");
+            send_success(&mut stdout, id, json!({ "kind": classify_query(query) }));
+            continue;
+        }
+
         let uri = match build_uri(conn_params) {
             Ok(uri) => uri,
             Err(error) => {
@@ -149,7 +156,7 @@ fn main() {
                     "MongoDB does not support stored routines",
                 );
             }
-            "execute_query" => {
+            "execute_query" | "execute_read_only_query" => {
                 let query = params.get("query").and_then(|q| q.as_str()).unwrap_or("");
                 let limit = params
                     .get("limit")
@@ -160,7 +167,14 @@ fn main() {
                     .and_then(|p| p.as_u64())
                     .map(|p| p as u32)
                     .unwrap_or(1);
-                match rt.block_on(execute_query(client, &db_name, query, limit, page)) {
+                let result = if method == "execute_read_only_query" {
+                    rt.block_on(execute_read_only_query(
+                        client, &db_name, query, limit, page,
+                    ))
+                } else {
+                    rt.block_on(execute_query(client, &db_name, query, limit, page))
+                };
+                match result {
                     Ok(v) => send_success(&mut stdout, id, v),
                     Err(e) => send_error(&mut stdout, id, -32012, &e),
                 }
@@ -984,7 +998,7 @@ struct CursorModifiers {
 /// shape. Anything after the call that would not run is an error: ignoring it
 /// would answer a different question than the one the user asked.
 fn parse_shell_query(query: &str) -> Result<Option<ParsedShellQuery>, String> {
-    let Some((mut parsed, rest)) = parse_shell_call(query) else {
+    let Some((mut parsed, rest)) = parse_shell_call(query)? else {
         return Ok(None);
     };
     parsed.cursor = parse_cursor_modifiers(&parsed.operation, rest)?;
@@ -992,28 +1006,28 @@ fn parse_shell_query(query: &str) -> Result<Option<ParsedShellQuery>, String> {
 }
 
 /// Splits the first call of the query from the text that follows it.
-fn parse_shell_call(query: &str) -> Option<(ParsedShellQuery, &str)> {
+fn parse_shell_call(query: &str) -> Result<Option<(ParsedShellQuery, &str)>, String> {
     let q = query.trim().trim_end_matches(';');
 
-    let rest = q.strip_prefix("db.")?;
-    let dot = rest.find('.')?;
-    let collection = rest[..dot].trim().to_string();
-    let after_coll = &rest[dot + 1..];
-
-    let paren = after_coll.find('(')?;
-    let operation = after_coll[..paren].trim().to_string();
-    let after_paren = &after_coll[paren + 1..];
-
-    let (args_str, rest) = split_call_args(after_paren).unwrap_or((after_paren.trim(), ""));
-    let args = split_top_level_args(args_str);
+    let Some((collection, after_coll)) =
+        q.strip_prefix("db.").and_then(|rest| rest.split_once('.'))
+    else {
+        return Ok(None);
+    };
+    let Some((operation, after_paren)) = after_coll.split_once('(') else {
+        return Ok(None);
+    };
+    let operation = operation.trim().to_string();
+    let (args, rest) =
+        split_call_args(after_paren).ok_or_else(|| format!("Missing ')' after '{operation}('"))?;
 
     let parsed = ParsedShellQuery {
-        collection,
+        collection: collection.trim().to_string(),
         operation,
-        args,
+        args: split_top_level_args(args),
         cursor: CursorModifiers::default(),
     };
-    Some((parsed, rest))
+    Ok(Some((parsed, rest)))
 }
 
 /// Reads the methods chained after the call: `.sort()`, `.skip()` and
@@ -1440,6 +1454,59 @@ fn write_result(affected: u64) -> JsonValue {
     })
 }
 
+/// A query as the driver understands it. Execution and classification both
+/// start from this value, so they can never read the same text differently.
+#[derive(Debug)]
+enum Statement {
+    /// Only comments. Schema changes MongoDB does not need (adding a field,
+    /// keeping a name) are reported by this driver as a comment, so there is
+    /// nothing to run.
+    Empty,
+    CreateCollection(String),
+    DropCollection(String),
+    Shell(ParsedShellQuery),
+    /// SQL-like text naming a collection, run as `find({})` on it.
+    Browse {
+        collection: String,
+        /// The text is one `SELECT`, not another statement with a `FROM`.
+        is_select: bool,
+    },
+}
+
+fn parse_statement(query: &str) -> Result<Statement, String> {
+    let q = strip_comment_lines(query);
+    let q = q.trim();
+
+    if q.is_empty() {
+        return Ok(Statement::Empty);
+    }
+    if let Some(collection) = parse_create_collection(q) {
+        return Ok(Statement::CreateCollection(collection));
+    }
+    if let Some(collection) = parse_sql_drop_table(q) {
+        return Ok(Statement::DropCollection(collection));
+    }
+    if let Some(parsed) = parse_shell_query(q)? {
+        return Ok(Statement::Shell(parsed));
+    }
+    if let Some(collection) = parse_sql_from_clause(q) {
+        let is_select = q
+            .split_whitespace()
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("select"))
+            && !q.trim_end_matches(';').contains(';');
+        return Ok(Statement::Browse {
+            collection,
+            is_select,
+        });
+    }
+
+    Err(
+        "Invalid query format. Use MongoDB shell syntax:\n  db.collection.find({})\n  db.collection.aggregate([...])"
+            .to_string(),
+    )
+}
+
 async fn execute_query(
     client: &Client,
     db_name: &str,
@@ -1447,51 +1514,215 @@ async fn execute_query(
     limit: Option<u32>,
     page: u32,
 ) -> Result<JsonValue, String> {
-    let q = strip_comment_lines(query);
-    let q = q.trim();
+    run_statement(client, db_name, parse_statement(query)?, limit, page).await
+}
 
-    // Schema changes MongoDB does not need (adding a field, keeping a name)
-    // are reported by this driver as a comment, so there is nothing to run.
-    if q.is_empty() {
-        return Ok(write_result(0));
-    }
+/// Runs a query only if it is a read.
+///
+/// MongoDB has no read-only session to delegate this to, so the guarantee is
+/// that the statement checked here is the very value that runs, and that a read
+/// can only reach the driver's `find`, `count` and `aggregate` calls, the last
+/// one with stages from [`READ_STAGES`].
+async fn execute_read_only_query(
+    client: &Client,
+    db_name: &str,
+    query: &str,
+    limit: Option<u32>,
+    page: u32,
+) -> Result<JsonValue, String> {
+    let statement = parse_read_only_statement(query)?;
+    run_statement(client, db_name, statement, limit, page).await
+}
 
-    if let Some(collection_name) = parse_create_collection(q) {
-        client
-            .database(db_name)
-            .create_collection(&collection_name)
+async fn run_statement(
+    client: &Client,
+    db_name: &str,
+    statement: Statement,
+    limit: Option<u32>,
+    page: u32,
+) -> Result<JsonValue, String> {
+    match statement {
+        Statement::Empty => Ok(write_result(0)),
+        Statement::CreateCollection(name) => {
+            client
+                .database(db_name)
+                .create_collection(&name)
+                .await
+                .map_err(safe_mongo_error)?;
+            Ok(write_result(0))
+        }
+        Statement::DropCollection(name) => {
+            let collection: mongodb::Collection<Document> =
+                client.database(db_name).collection(&name);
+            collection.drop().await.map_err(safe_mongo_error)?;
+            Ok(write_result(0))
+        }
+        Statement::Shell(parsed) => {
+            dispatch_shell_query(client, db_name, parsed, limit, page).await
+        }
+        Statement::Browse { collection, .. } => {
+            execute_find(
+                client.database(db_name).collection(&collection),
+                doc! {},
+                None,
+                &CursorModifiers::default(),
+                limit,
+                page,
+            )
             .await
-            .map_err(safe_mongo_error)?;
-        return Ok(write_result(0));
+        }
     }
+}
 
-    if let Some(collection_name) = parse_sql_drop_table(q) {
-        let collection: mongodb::Collection<Document> =
-            client.database(db_name).collection(&collection_name);
-        collection.drop().await.map_err(safe_mongo_error)?;
-        return Ok(write_result(0));
+// ---------------------------------------------------------------------------
+// Query classification
+// ---------------------------------------------------------------------------
+
+/// Aggregation stages that only read. A stage missing here is not trusted, so
+/// one added by a future server asks for approval until it is reviewed.
+const READ_STAGES: [&str; 32] = [
+    "$addFields",
+    "$bucket",
+    "$bucketAuto",
+    "$collStats",
+    "$count",
+    "$densify",
+    "$documents",
+    "$facet",
+    "$fill",
+    "$geoNear",
+    "$graphLookup",
+    "$group",
+    "$indexStats",
+    "$limit",
+    "$lookup",
+    "$match",
+    "$project",
+    "$redact",
+    "$replaceRoot",
+    "$replaceWith",
+    "$sample",
+    "$search",
+    "$searchMeta",
+    "$set",
+    "$setWindowFields",
+    "$skip",
+    "$sort",
+    "$sortByCount",
+    "$unionWith",
+    "$unset",
+    "$unwind",
+    "$vectorSearch",
+];
+
+/// Operators that run JavaScript on the server.
+const JAVASCRIPT_OPERATORS: [&str; 3] = ["$where", "$function", "$accumulator"];
+
+/// The kind of `query` for the host's read-only policies: `select`, `write`,
+/// `ddl`, or `unknown` for anything not known to be safe.
+fn classify_query(query: &str) -> &'static str {
+    parse_statement(query).map_or("unknown", |statement| statement_kind(&statement))
+}
+
+fn parse_read_only_statement(query: &str) -> Result<Statement, String> {
+    let statement = parse_statement(query)?;
+    match statement_kind(&statement) {
+        "select" => Ok(statement),
+        kind => Err(format!(
+            "Refused by the read-only execution: this statement is not a known read \
+             (classified as '{kind}'). Nothing was run"
+        )),
     }
+}
 
-    if let Some(parsed) = parse_shell_query(q)? {
-        return dispatch_shell_query(client, db_name, parsed, limit, page).await;
+fn statement_kind(statement: &Statement) -> &'static str {
+    match statement {
+        Statement::CreateCollection(_) | Statement::DropCollection(_) => "ddl",
+        Statement::Shell(parsed) => shell_query_kind(parsed),
+        Statement::Browse {
+            is_select: true, ..
+        } => "select",
+        Statement::Browse { .. } | Statement::Empty => "unknown",
     }
+}
 
-    if let Some(collection_name) = parse_sql_from_clause(q) {
-        return execute_find(
-            client.database(db_name).collection(&collection_name),
-            doc! {},
-            None,
-            &CursorModifiers::default(),
-            limit,
-            page,
-        )
-        .await;
+fn shell_query_kind(parsed: &ParsedShellQuery) -> &'static str {
+    let args = &parsed.args;
+    // Arguments go through the parsers the execution uses.
+    let is_read = match parsed.operation.as_str() {
+        "find" => is_read_document(args.first()) && is_read_document(args.get(1)),
+        "findOne" | "count" | "countDocuments" => is_read_document(args.first()),
+        "estimatedDocumentCount" => true,
+        "aggregate" => match parse_arg_as_pipeline(args.first()) {
+            Ok(pipeline) if pipeline.iter().any(is_writing_stage) => return "write",
+            Ok(pipeline) => is_read_pipeline(&pipeline),
+            Err(_) => false,
+        },
+        "insertOne" | "insertMany" | "updateOne" | "updateMany" | "replaceOne" | "deleteOne"
+        | "deleteMany" => return "write",
+        "createIndex" | "dropIndex" | "drop" => return "ddl",
+        _ => false,
+    };
+    if is_read {
+        "select"
+    } else {
+        "unknown"
     }
+}
 
-    Err(
-        "Invalid query format. Use MongoDB shell syntax:\n  db.collection.find({})\n  db.collection.aggregate([...])"
-            .to_string(),
-    )
+fn is_read_document(arg: Option<&String>) -> bool {
+    parse_arg_as_doc(arg).is_ok_and(|document| !runs_javascript(&document))
+}
+
+fn is_writing_stage(stage: &Document) -> bool {
+    matches!(
+        stage.keys().next().map(String::as_str),
+        Some("$out" | "$merge")
+    ) && stage.len() == 1
+}
+
+fn is_read_pipeline(pipeline: &[Document]) -> bool {
+    pipeline.iter().all(is_read_stage)
+}
+
+fn is_read_stage(stage: &Document) -> bool {
+    let mut fields = stage.iter();
+    let (Some((name, body)), None) = (fields.next(), fields.next()) else {
+        return false;
+    };
+    if !READ_STAGES.contains(&name.as_str()) || runs_javascript(stage) {
+        return false;
+    }
+    // Stages that carry pipelines of their own.
+    match (name.as_str(), body) {
+        ("$facet", Bson::Document(facets)) => facets.values().all(is_read_pipeline_value),
+        ("$facet", _) => false,
+        ("$lookup" | "$unionWith", Bson::Document(body)) => {
+            body.get("pipeline").is_none_or(is_read_pipeline_value)
+        }
+        _ => true,
+    }
+}
+
+fn is_read_pipeline_value(value: &Bson) -> bool {
+    value.as_array().is_some_and(|stages| {
+        stages
+            .iter()
+            .all(|stage| stage.as_document().is_some_and(is_read_stage))
+    })
+}
+
+fn runs_javascript(document: &Document) -> bool {
+    fn in_value(value: &Bson) -> bool {
+        match value {
+            Bson::Document(document) => runs_javascript(document),
+            Bson::Array(values) => values.iter().any(in_value),
+            _ => false,
+        }
+    }
+    document
+        .iter()
+        .any(|(key, value)| JAVASCRIPT_OPERATORS.contains(&key.as_str()) || in_value(value))
 }
 
 async fn dispatch_shell_query(
@@ -2890,5 +3121,159 @@ mod tests {
             window(Some(u32::MAX), u32::MAX, 0, None).0,
             (u64::from(u32::MAX) - 1) * u64::from(u32::MAX)
         );
+    }
+
+    fn assert_kind(kind: &str, queries: &[&str]) {
+        for query in queries {
+            assert_eq!(classify_query(query), kind, "{query}");
+            // The protected execution accepts exactly what is called a read.
+            assert_eq!(
+                parse_read_only_statement(query).is_ok(),
+                kind == "select",
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_are_classified_as_select() {
+        assert_kind(
+            "select",
+            &[
+                "db.users.find()",
+                "db.users.find({\"age\": {\"$gt\": 18}}, {\"name\": 1}).sort({\"age\": -1}).limit(5);",
+                "// who is active\ndb.users.find({\"active\": true})",
+                "db.users.findOne({\"note\": \"$out\"})",
+                "db.users.count({})",
+                "db.users.countDocuments({\"role\": \"admin\"})",
+                "db.users.estimatedDocumentCount()",
+                "SELECT * FROM \"users\"",
+                "select * from users;",
+            ],
+        );
+    }
+
+    #[test]
+    fn aggregations_made_of_reading_stages_are_select() {
+        assert_kind(
+            "select",
+            &[
+                "db.orders.aggregate([])",
+                "db.orders.aggregate([{\"$match\": {\"a\": 1}}, {\"$group\": {\"_id\": \"$b\", \"n\": {\"$sum\": 1}}}, {\"$sort\": {\"n\": -1}}]).toArray()",
+                "db.orders.aggregate([{\"$lookup\": {\"from\": \"u\", \"pipeline\": [{\"$match\": {}}], \"as\": \"u\"}}])",
+                "db.orders.aggregate([{\"$unionWith\": \"old\"}])",
+                "db.orders.aggregate([{\"$unionWith\": {\"coll\": \"old\", \"pipeline\": [{\"$limit\": 1}]}}])",
+                "db.orders.aggregate([{\"$facet\": {\"a\": [{\"$count\": \"n\"}], \"b\": [{\"$limit\": 1}]}}])",
+                "db.orders.aggregate([{\"$set\": {\"all\": {\"$mergeObjects\": [\"$a\", \"$b\"]}}}])",
+            ],
+        );
+    }
+
+    #[test]
+    fn aggregations_that_write_a_collection_are_writes() {
+        assert_kind(
+            "write",
+            &[
+                "db.orders.aggregate([{\"$match\": {}}, {\"$out\": \"copy\"}])",
+                "db.orders.aggregate([{\"$merge\": {\"into\": \"copy\"}}])",
+                "db.orders.aggregate([{\"\\u0024out\": \"copy\"}])",
+            ],
+        );
+    }
+
+    #[test]
+    fn aggregations_the_driver_does_not_know_to_be_reads_are_unknown() {
+        assert_kind(
+            "unknown",
+            &[
+                "db.orders.aggregate([{\"$someFutureStage\": {}}])",
+                "db.orders.aggregate([{\"$changeStream\": {}}])",
+                "db.orders.aggregate([{\"$match\": {}, \"$out\": \"copy\"}])",
+                "db.orders.aggregate([{}])",
+                "db.orders.aggregate([{\"$lookup\": {\"from\": \"u\", \"pipeline\": [{\"$out\": \"x\"}], \"as\": \"u\"}}])",
+                "db.orders.aggregate([{\"$unionWith\": {\"coll\": \"u\", \"pipeline\": [{\"$merge\": \"x\"}]}}])",
+                "db.orders.aggregate([{\"$facet\": {\"a\": [{\"$out\": \"x\"}]}}])",
+                "db.orders.aggregate([{\"$facet\": {\"a\": \"not a pipeline\"}}])",
+            ],
+        );
+    }
+
+    #[test]
+    fn server_side_javascript_is_not_trusted_as_a_read() {
+        assert_kind(
+            "unknown",
+            &[
+                "db.users.find({\"$where\": \"sleep(1000)\"})",
+                "db.users.countDocuments({\"$or\": [{\"$where\": \"true\"}]})",
+                "db.users.find({}, {\"x\": {\"$function\": {\"body\": \"f\", \"args\": [], \"lang\": \"js\"}}})",
+                "db.users.aggregate([{\"$group\": {\"_id\": null, \"x\": {\"$accumulator\": {}}}}])",
+            ],
+        );
+    }
+
+    #[test]
+    fn data_changes_are_writes() {
+        assert_kind(
+            "write",
+            &[
+                "db.users.insertOne({\"a\": 1})",
+                "db.users.insertMany([{\"a\": 1}])",
+                "db.users.updateOne({}, {\"$set\": {\"a\": 1}})",
+                "db.users.updateMany({}, {\"$set\": {\"a\": 1}})",
+                "db.users.replaceOne({}, {\"a\": 1})",
+                "db.users.deleteOne({})",
+                "db.users.deleteMany({})",
+            ],
+        );
+    }
+
+    #[test]
+    fn structure_changes_are_ddl() {
+        assert_kind(
+            "ddl",
+            &[
+                "db.createCollection(\"orders\")",
+                "db.users.createIndex({\"a\": 1})",
+                "db.users.dropIndex(\"a_1\")",
+                "db.users.drop()",
+                "DROP TABLE \"users\"",
+            ],
+        );
+    }
+
+    #[test]
+    fn anything_the_driver_cannot_read_is_unknown() {
+        assert_kind(
+            "unknown",
+            &[
+                "",
+                "// only a comment",
+                "db.users.find({}); db.users.drop()",
+                "db.users.find({a: 1})",
+                "db.users.find([])",
+                "db.users.find({}",
+                "db.users.aggregate({})",
+                "db.users.mapReduce({})",
+                "db.users.FIND({})",
+                "SELECT * FROM users; DROP TABLE users",
+                "DELETE FROM users",
+                "SELECT 1",
+                "hello",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_refused_statement_says_that_nothing_was_run() {
+        let error = parse_read_only_statement("db.users.drop()").unwrap_err();
+        assert!(error.contains("read-only"), "{error}");
+    }
+
+    #[test]
+    fn the_manifest_declares_the_read_only_contract() {
+        let manifest: JsonValue = serde_json::from_str(include_str!("../.tabularium")).unwrap();
+        for capability in ["query_classification", "read_only_queries"] {
+            assert_eq!(manifest["capabilities"][capability], true, "{capability}");
+        }
     }
 }
