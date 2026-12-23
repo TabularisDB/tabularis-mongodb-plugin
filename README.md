@@ -148,6 +148,7 @@ db.users.countDocuments({"role": "admin"})
 // Write documents
 db.users.insertOne({"name": "Ada", "age": 36})
 db.users.updateMany({"active": true}, {"$set": {"role": "member"}})
+db.users.updateOne({"name": "Ada"}, {"$set": {"age": 37}}, {"upsert": true})
 db.users.deleteOne({"name": "Ada"})
 
 // Collection and index management
@@ -163,6 +164,10 @@ Arguments are parsed as strict JSON, so keys and string values need double quote
 inside the window they select. `.toArray()` and `.pretty()` are accepted and change
 nothing. Any other text after the call, including a second statement, is an error
 and nothing is run. To sort or limit an aggregation, use pipeline stages.
+
+Options are read where the driver supports them: `upsert` and `arrayFilters` on
+updates, `upsert` on `replaceOne`, `allowDiskUse` on `aggregate`, and the index
+options of `createIndex`. Any other extra argument is an error.
 
 ### SQL-like (for table browsing)
 

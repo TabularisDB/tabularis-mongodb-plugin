@@ -1,6 +1,9 @@
 use bson::{doc, Bson, Document};
 use futures::StreamExt;
-use mongodb::{options::FindOptions, Client};
+use mongodb::{
+    options::{AggregateOptions, FindOptions, ReplaceOptions, UpdateOptions},
+    Client,
+};
 use serde_json::{json, Value as JsonValue};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
@@ -1002,6 +1005,7 @@ fn parse_shell_query(query: &str) -> Result<Option<ParsedShellQuery>, String> {
         return Ok(None);
     };
     parsed.cursor = parse_cursor_modifiers(&parsed.operation, rest)?;
+    check_arguments(&parsed.operation, &parsed.args)?;
     Ok(Some(parsed))
 }
 
@@ -1283,6 +1287,11 @@ fn parse_arg_as_doc(arg: Option<&String>) -> Result<Document, String> {
             }
         }
     }
+}
+
+fn parse_projection(arg: Option<&String>) -> Result<Option<Document>, String> {
+    let projection = parse_arg_as_doc(arg)?;
+    Ok(Some(projection).filter(|projection| !projection.is_empty()))
 }
 
 fn parse_arg_as_pipeline(arg: Option<&String>) -> Result<Vec<Document>, String> {
@@ -1650,8 +1659,8 @@ fn shell_query_kind(parsed: &ParsedShellQuery) -> &'static str {
     let args = &parsed.args;
     // Arguments go through the parsers the execution uses.
     let is_read = match parsed.operation.as_str() {
-        "find" => is_read_document(args.first()) && is_read_document(args.get(1)),
-        "findOne" | "count" | "countDocuments" => is_read_document(args.first()),
+        "find" | "findOne" => is_read_document(args.first()) && is_read_document(args.get(1)),
+        "count" | "countDocuments" => is_read_document(args.first()),
         "estimatedDocumentCount" => true,
         "aggregate" => match parse_arg_as_pipeline(args.first()) {
             Ok(pipeline) if pipeline.iter().any(is_writing_stage) => return "write",
@@ -1725,6 +1734,91 @@ fn runs_javascript(document: &Document) -> bool {
         .any(|(key, value)| JAVASCRIPT_OPERATORS.contains(&key.as_str()) || in_value(value))
 }
 
+/// Rejects arguments the execution would not use. Dropping one silently runs
+/// something else than what was asked, e.g. an update without its `upsert`.
+fn check_arguments(operation: &str, args: &[String]) -> Result<(), String> {
+    let used = match operation {
+        "estimatedDocumentCount" | "drop" => 0,
+        "count" | "countDocuments" | "insertOne" | "insertMany" | "deleteOne" | "deleteMany"
+        | "dropIndex" => 1,
+        "find" | "findOne" | "aggregate" | "createIndex" => 2,
+        "updateOne" | "updateMany" | "replaceOne" => 3,
+        // Not an operation this driver runs: the execution names it.
+        _ => return Ok(()),
+    };
+    // An empty document asks for nothing, so there is nothing to lose.
+    let ignored = args
+        .iter()
+        .skip(used)
+        .find(|arg| !parse_filter_str(arg).is_ok_and(|document| document.is_empty()));
+    if let Some(arg) = ignored {
+        return Err(format!(
+            "Unsupported argument of '{operation}()': '{}'. Nothing was run",
+            excerpt(arg)
+        ));
+    }
+
+    match operation {
+        "aggregate" => parse_allow_disk_use(args.get(1)).map(|_| ()),
+        "updateOne" | "updateMany" => parse_update_options(args.get(2), true).map(|_| ()),
+        "replaceOne" => parse_update_options(args.get(2), false).map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
+/// The options of an update this driver supports.
+#[derive(Debug, Default, PartialEq)]
+struct UpdateChoices {
+    upsert: Option<bool>,
+    array_filters: Option<Vec<Document>>,
+}
+
+/// Reads the third argument of an update. `replaceOne` takes no array filters.
+fn parse_update_options(
+    arg: Option<&String>,
+    takes_array_filters: bool,
+) -> Result<UpdateChoices, String> {
+    let mut choices = UpdateChoices::default();
+    for (name, value) in parse_arg_as_doc(arg)? {
+        match (name.as_str(), value) {
+            ("upsert", Bson::Boolean(upsert)) => choices.upsert = Some(upsert),
+            ("arrayFilters", Bson::Array(filters)) if takes_array_filters => {
+                let filters = filters
+                    .into_iter()
+                    .map(|filter| match filter {
+                        Bson::Document(filter) => Ok(filter),
+                        _ => Err(unsupported_option("arrayFilters")),
+                    })
+                    .collect::<Result<_, _>>()?;
+                choices.array_filters = Some(filters);
+            }
+            (name, _) => return Err(unsupported_option(name)),
+        }
+    }
+    Ok(choices)
+}
+
+/// Reads the second argument of an aggregation.
+fn parse_allow_disk_use(arg: Option<&String>) -> Result<Option<bool>, String> {
+    let mut allow_disk_use = None;
+    for (name, value) in parse_arg_as_doc(arg)? {
+        match (name.as_str(), value) {
+            ("allowDiskUse", Bson::Boolean(allow)) => allow_disk_use = Some(allow),
+            (name, _) => return Err(unsupported_option(name)),
+        }
+    }
+    Ok(allow_disk_use)
+}
+
+fn unsupported_option(name: &str) -> String {
+    format!("Unsupported option or value for '{name}'. Nothing was run")
+}
+
+/// Documents an update changed, counting the one an upsert inserted.
+fn changed_documents(result: mongodb::results::UpdateResult) -> u64 {
+    result.modified_count + u64::from(result.upserted_id.is_some())
+}
+
 async fn dispatch_shell_query(
     client: &Client,
     db_name: &str,
@@ -1738,11 +1832,7 @@ async fn dispatch_shell_query(
     match parsed.operation.as_str() {
         "find" => {
             let filter = parse_arg_as_doc(args.first())?;
-            let projection = if args.len() > 1 && !args[1].trim().is_empty() {
-                Some(parse_arg_as_doc(args.get(1))?)
-            } else {
-                None
-            };
+            let projection = parse_projection(args.get(1))?;
             execute_find(
                 client.database(db_name).collection(coll),
                 filter,
@@ -1758,7 +1848,7 @@ async fn dispatch_shell_query(
             execute_find(
                 client.database(db_name).collection(coll),
                 filter,
-                None,
+                parse_projection(args.get(1))?,
                 &parsed.cursor,
                 Some(1),
                 1,
@@ -1767,7 +1857,11 @@ async fn dispatch_shell_query(
         }
         "aggregate" => {
             let pipeline = parse_arg_as_pipeline(args.first())?;
-            execute_aggregate(client, db_name, coll, pipeline, limit, page).await
+            let options = AggregateOptions::builder()
+                .allow_disk_use(parse_allow_disk_use(args.get(1))?)
+                .build();
+            let collection = client.database(db_name).collection(coll);
+            execute_aggregate(collection, pipeline, options, limit, page).await
         }
         "count" | "countDocuments" => {
             let filter = parse_arg_as_doc(args.first())?;
@@ -1827,29 +1921,32 @@ async fn dispatch_shell_query(
             let update = parse_arg_as_doc(args.get(1))?;
             let db = client.database(db_name);
             let collection: mongodb::Collection<Document> = db.collection(coll);
-            let modified = match parsed.operation.as_str() {
-                "updateOne" => {
+            let is_replace = parsed.operation == "replaceOne";
+            let choices = parse_update_options(args.get(2), !is_replace)?;
+            let result = if is_replace {
+                let options = ReplaceOptions::builder().upsert(choices.upsert).build();
+                collection
+                    .replace_one(filter, update)
+                    .with_options(options)
+                    .await
+            } else {
+                let options = UpdateOptions::builder()
+                    .upsert(choices.upsert)
+                    .array_filters(choices.array_filters)
+                    .build();
+                if parsed.operation == "updateOne" {
                     collection
                         .update_one(filter, update)
+                        .with_options(options)
                         .await
-                        .map_err(safe_mongo_error)?
-                        .modified_count
-                }
-                "updateMany" => {
+                } else {
                     collection
                         .update_many(filter, update)
+                        .with_options(options)
                         .await
-                        .map_err(safe_mongo_error)?
-                        .modified_count
-                }
-                _ => {
-                    collection
-                        .replace_one(filter, update)
-                        .await
-                        .map_err(safe_mongo_error)?
-                        .modified_count
                 }
             };
+            let modified = changed_documents(result.map_err(safe_mongo_error)?);
             Ok(write_result(modified))
         }
         "deleteOne" | "deleteMany" => {
@@ -1987,18 +2084,15 @@ async fn execute_find(
 }
 
 async fn execute_aggregate(
-    client: &Client,
-    db_name: &str,
-    collection_name: &str,
+    collection: mongodb::Collection<Document>,
     pipeline: Vec<Document>,
+    options: AggregateOptions,
     limit: Option<u32>,
     page: u32,
 ) -> Result<JsonValue, String> {
-    let db = client.database(db_name);
-    let collection: mongodb::Collection<Document> = db.collection(collection_name);
-
     let mut cursor = collection
         .aggregate(pipeline)
+        .with_options(options)
         .await
         .map_err(safe_mongo_error)?;
 
@@ -3275,5 +3369,78 @@ mod tests {
         for capability in ["query_classification", "read_only_queries"] {
             assert_eq!(manifest["capabilities"][capability], true, "{capability}");
         }
+    }
+
+    #[test]
+    fn arguments_that_would_be_ignored_are_rejected() {
+        for query in [
+            "db.x.find({}, {}, {\"hint\": \"a_1\"})",
+            "db.x.countDocuments({}, {\"limit\": 5})",
+            "db.x.estimatedDocumentCount({\"a\": 1})",
+            "db.x.aggregate([], {\"collation\": {\"locale\": \"it\"}})",
+            "db.x.insertOne({}, {\"writeConcern\": {\"w\": 0}})",
+            "db.x.insertMany([], {\"ordered\": false})",
+            "db.x.updateOne({}, {}, {\"upsertt\": true})",
+            "db.x.updateMany({}, {}, {\"upsert\": \"yes\"})",
+            "db.x.updateOne({}, {}, {\"arrayFilters\": {}})",
+            "db.x.replaceOne({}, {}, {\"arrayFilters\": []})",
+            "db.x.deleteOne({}, {\"collation\": {}})",
+            "db.x.deleteMany({\"a\": 1}, {\"b\": 1})",
+            "db.x.drop({\"writeConcern\": {}})",
+        ] {
+            let error = parse_statement(query).expect_err(query);
+            assert!(error.contains("Nothing was run"), "{query}: {error}");
+            assert_eq!(classify_query(query), "unknown", "{query}");
+        }
+    }
+
+    #[test]
+    fn empty_trailing_arguments_ask_for_nothing_and_are_accepted() {
+        for query in [
+            "db.x.find({}, {}, {})",
+            "db.x.countDocuments({}, {})",
+            "db.x.estimatedDocumentCount({})",
+            "db.x.aggregate([], {})",
+            "db.x.updateOne({}, {\"$set\": {\"a\": 1}}, {})",
+        ] {
+            assert!(parse_statement(query).is_ok(), "{query}");
+        }
+    }
+
+    #[test]
+    fn update_options_are_read() {
+        let args =
+            shell("db.x.updateOne({}, {}, {\"upsert\": true, \"arrayFilters\": [{\"i.a\": 1}]})")
+                .args;
+        let options = parse_update_options(args.get(2), true).unwrap();
+        assert_eq!(options.upsert, Some(true));
+        assert_eq!(options.array_filters, Some(vec![doc! { "i.a": 1_i64 }]));
+
+        assert_eq!(
+            parse_update_options(None, true).unwrap(),
+            UpdateChoices::default()
+        );
+    }
+
+    #[test]
+    fn aggregate_accepts_allow_disk_use() {
+        let query = "db.x.aggregate([], {\"allowDiskUse\": true})";
+        assert_eq!(classify_query(query), "select");
+        assert_eq!(
+            parse_allow_disk_use(shell(query).args.get(1)),
+            Ok(Some(true))
+        );
+    }
+
+    #[test]
+    fn a_find_one_projection_is_checked_like_the_one_of_find() {
+        assert_kind("select", &["db.x.findOne({}, {\"a\": 1})"]);
+        assert_kind(
+            "unknown",
+            &[
+                "db.x.findOne({}, {\"a\": {\"$function\": {}}})",
+                "db.x.findOne({}, [])",
+            ],
+        );
     }
 }
