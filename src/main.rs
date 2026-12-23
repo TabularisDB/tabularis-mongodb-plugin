@@ -1595,6 +1595,38 @@ async fn execute_find(
     }))
 }
 
+/// Adds the stages that make the server return only the requested page, plus
+/// one document that tells whether another page follows. `$out` and `$merge`
+/// must stay last and return no documents, so those pipelines are left alone.
+fn page_pipeline(mut pipeline: Vec<Document>, page_size: Option<u32>, page: u32) -> Vec<Document> {
+    let Some(size) = page_size.map(i64::from) else {
+        return pipeline;
+    };
+    let writes = pipeline
+        .last()
+        .is_some_and(|stage| stage.contains_key("$out") || stage.contains_key("$merge"));
+    if writes {
+        return pipeline;
+    }
+
+    let offset = (i64::from(page.max(1)) - 1).saturating_mul(size);
+    if offset > 0 {
+        pipeline.push(doc! { "$skip": offset });
+    }
+    pipeline.push(doc! { "$limit": size + 1 });
+    pipeline
+}
+
+/// The size of the whole result, known without counting only when this page
+/// reaches its end.
+fn known_total(page_size: Option<u32>, page: u32, rows: usize, has_more: bool) -> Option<u64> {
+    if has_more || (rows == 0 && page > 1) {
+        return None;
+    }
+    let offset = page_size.map_or(0, |size| (u64::from(page.max(1)) - 1) * u64::from(size));
+    Some(offset + rows as u64)
+}
+
 async fn execute_aggregate(
     client: &Client,
     db_name: &str,
@@ -1606,30 +1638,32 @@ async fn execute_aggregate(
     let db = client.database(db_name);
     let collection: mongodb::Collection<Document> = db.collection(collection_name);
 
+    let page = page.max(1);
     let mut cursor = collection
-        .aggregate(pipeline)
+        .aggregate(page_pipeline(pipeline, limit, page))
         .await
         .map_err(safe_mongo_error)?;
 
-    let mut all_docs: Vec<Document> = Vec::new();
+    let mut docs: Vec<Document> = Vec::new();
     while let Some(result) = cursor.next().await {
         let doc: Document = result.map_err(safe_mongo_error)?;
-        all_docs.push(doc);
+        docs.push(doc);
     }
 
-    let page = if page == 0 { 1 } else { page };
-    let (start, end, has_more) = if let Some(l) = limit {
-        let s = ((page - 1) * l) as usize;
-        let e = (s + l as usize).min(all_docs.len());
-        let more = e < all_docs.len();
-        (s, e, more)
-    } else {
-        (0usize, all_docs.len(), false)
-    };
-
-    let page_docs = &all_docs[start.min(all_docs.len())..end.min(all_docs.len())];
-    let columns = collect_columns(page_docs);
-    let rows = docs_to_rows(page_docs, &columns);
+    let has_more = limit.is_some_and(|size| docs.len() > size as usize);
+    if let Some(size) = limit {
+        docs.truncate(size as usize);
+    }
+    let columns = collect_columns(&docs);
+    let rows = docs_to_rows(&docs, &columns);
+    let pagination = limit.map(|size| {
+        json!({
+            "page": page,
+            "page_size": size,
+            "total_rows": known_total(limit, page, rows.len(), has_more),
+            "has_more": has_more,
+        })
+    });
 
     Ok(json!({
         "columns": columns,
@@ -1637,16 +1671,7 @@ async fn execute_aggregate(
         "affected_rows": 0,
         "truncated": has_more,
         "has_more": has_more,
-        "pagination": if limit.is_some() {
-            json!({
-                "page": page,
-                "page_size": limit.unwrap(),
-                "total_rows": all_docs.len() as u64,
-                "has_more": has_more,
-            })
-        } else {
-            JsonValue::Null
-        },
+        "pagination": pagination,
     }))
 }
 
@@ -2578,5 +2603,55 @@ mod tests {
             strip_comment_lines("// note\ndb.people.find({})").trim(),
             "db.people.find({})"
         );
+    }
+
+    #[test]
+    fn a_result_page_is_cut_by_the_server() {
+        let pipeline = vec![doc! { "$sort": { "n": 1 } }];
+        assert_eq!(
+            page_pipeline(pipeline.clone(), Some(100), 1),
+            [doc! { "$sort": { "n": 1 } }, doc! { "$limit": 101_i64 }]
+        );
+        assert_eq!(
+            page_pipeline(pipeline, Some(100), 3),
+            [
+                doc! { "$sort": { "n": 1 } },
+                doc! { "$skip": 200_i64 },
+                doc! { "$limit": 101_i64 },
+            ]
+        );
+    }
+
+    #[test]
+    fn page_zero_is_the_first_page() {
+        assert_eq!(
+            page_pipeline(vec![], Some(10), 0),
+            [doc! { "$limit": 11_i64 }]
+        );
+    }
+
+    #[test]
+    fn an_unpaged_aggregation_is_left_alone() {
+        let pipeline = vec![doc! { "$match": {} }];
+        assert_eq!(page_pipeline(pipeline.clone(), None, 1), pipeline);
+    }
+
+    #[test]
+    fn nothing_is_added_after_a_stage_that_must_be_last() {
+        for last in [doc! { "$out": "copy" }, doc! { "$merge": "copy" }] {
+            let pipeline = vec![doc! { "$match": {} }, last];
+            assert_eq!(page_pipeline(pipeline.clone(), Some(100), 1), pipeline);
+        }
+    }
+
+    #[test]
+    fn the_total_is_known_only_on_the_last_page() {
+        assert_eq!(known_total(Some(10), 1, 10, true), None);
+        assert_eq!(known_total(Some(10), 1, 4, false), Some(4));
+        assert_eq!(known_total(Some(10), 1, 0, false), Some(0));
+        assert_eq!(known_total(Some(10), 3, 4, false), Some(24));
+        // An empty page past the end says nothing about where the end is.
+        assert_eq!(known_total(Some(10), 3, 0, false), None);
+        assert_eq!(known_total(None, 1, 7, false), Some(7));
     }
 }
