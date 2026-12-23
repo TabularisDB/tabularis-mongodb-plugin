@@ -964,13 +964,35 @@ async fn get_indexes(
 // ---------------------------------------------------------------------------
 
 /// Holds a parsed `db.collection.operation(args)` query.
+#[derive(Debug)]
 struct ParsedShellQuery {
     collection: String,
     operation: String,
     args: Vec<String>,
+    cursor: CursorModifiers,
 }
 
-fn parse_shell_query(query: &str) -> Option<ParsedShellQuery> {
+/// What the cursor methods chained after a `find(...)` ask for.
+#[derive(Debug, Default, PartialEq)]
+struct CursorModifiers {
+    sort: Option<Document>,
+    skip: Option<u64>,
+    limit: Option<u64>,
+}
+
+/// Reads `db.collection.operation(args)`, `Ok(None)` when the text has another
+/// shape. Anything after the call that would not run is an error: ignoring it
+/// would answer a different question than the one the user asked.
+fn parse_shell_query(query: &str) -> Result<Option<ParsedShellQuery>, String> {
+    let Some((mut parsed, rest)) = parse_shell_call(query) else {
+        return Ok(None);
+    };
+    parsed.cursor = parse_cursor_modifiers(&parsed.operation, rest)?;
+    Ok(Some(parsed))
+}
+
+/// Splits the first call of the query from the text that follows it.
+fn parse_shell_call(query: &str) -> Option<(ParsedShellQuery, &str)> {
     let q = query.trim().trim_end_matches(';');
 
     let rest = q.strip_prefix("db.")?;
@@ -982,18 +1004,139 @@ fn parse_shell_query(query: &str) -> Option<ParsedShellQuery> {
     let operation = after_coll[..paren].trim().to_string();
     let after_paren = &after_coll[paren + 1..];
 
-    let args_str = find_balanced_args(after_paren)?;
+    let (args_str, rest) = split_call_args(after_paren).unwrap_or((after_paren.trim(), ""));
     let args = split_top_level_args(args_str);
 
-    Some(ParsedShellQuery {
+    let parsed = ParsedShellQuery {
         collection,
         operation,
         args,
-    })
+        cursor: CursorModifiers::default(),
+    };
+    Some((parsed, rest))
 }
 
-/// Returns the substring before the matching `)` at depth 0.
-fn find_balanced_args(s: &str) -> Option<&str> {
+/// Reads the methods chained after the call: `.sort()`, `.skip()` and
+/// `.limit()` on a `find`, plus `.toArray()` and `.pretty()`, which change
+/// nothing here because results are always returned as rows.
+fn parse_cursor_modifiers(operation: &str, text: &str) -> Result<CursorModifiers, String> {
+    let mut cursor = CursorModifiers::default();
+    let mut rest = skip_blanks_and_comments(text);
+
+    while let Some(chained) = rest.strip_prefix('.') {
+        let (method, after_paren) = chained
+            .split_once('(')
+            .ok_or_else(|| format!("Expected a method call at '{}'", excerpt(rest)))?;
+        let method = method.trim();
+        let (args, after_call) = split_call_args(after_paren)
+            .ok_or_else(|| format!("Missing ')' after '.{method}('"))?;
+        let args = split_top_level_args(args);
+
+        match (operation, method) {
+            ("find", "sort") => cursor.sort = Some(sort_argument(&args)?),
+            ("find", "skip") => cursor.skip = Some(count_argument(method, &args)?),
+            // As in the shell, `limit(0)` is the same as no limit.
+            ("find", "limit") => {
+                cursor.limit = Some(count_argument(method, &args)?).filter(|limit| *limit > 0)
+            }
+            ("find" | "aggregate", "toArray" | "pretty") if args.is_empty() => {}
+            ("find" | "aggregate", "toArray" | "pretty") => {
+                return Err(format!("'.{method}()' takes no arguments"));
+            }
+            ("find", _) => {
+                return Err(format!(
+                    "Unsupported cursor method '.{method}()'. Supported after find: \
+                     sort, skip, limit, toArray, pretty"
+                ));
+            }
+            ("aggregate", _) => {
+                return Err(format!(
+                    "Unsupported cursor method '.{method}()' after aggregate. \
+                     Use pipeline stages such as $sort, $skip and $limit"
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "'.{method}()' cannot follow '{operation}()'. Nothing was run"
+                ));
+            }
+        }
+        rest = skip_blanks_and_comments(after_call);
+    }
+
+    while let Some(after) = rest.strip_prefix(';') {
+        rest = skip_blanks_and_comments(after);
+    }
+    if rest.is_empty() {
+        Ok(cursor)
+    } else {
+        Err(format!(
+            "Unexpected text after the statement: '{}'. Run one statement at a time",
+            excerpt(rest)
+        ))
+    }
+}
+
+fn sort_argument(args: &[String]) -> Result<Document, String> {
+    match args {
+        [sort] => parse_filter_str(sort).map_err(|e| format!("Invalid '.sort()' argument: {e}")),
+        _ => Err("'.sort()' takes one document, e.g. .sort({\"name\": 1})".to_string()),
+    }
+}
+
+fn count_argument(method: &str, args: &[String]) -> Result<u64, String> {
+    match args {
+        [count] => count.parse().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| format!("'.{method}()' takes one non-negative integer"))
+}
+
+/// Skips whitespace and `//` comments.
+fn skip_blanks_and_comments(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    while rest.starts_with("//") {
+        rest = rest
+            .split_once('\n')
+            .map_or("", |(_, after)| after.trim_start());
+    }
+    rest
+}
+
+/// The start of `text`, short enough for an error message.
+fn excerpt(text: &str) -> String {
+    text.chars().take(40).collect()
+}
+
+/// The part of a cursor one result page reads.
+#[derive(Debug, PartialEq)]
+struct FindWindow {
+    skip: u64,
+    /// Documents to request, `None` for all of them.
+    fetch: Option<u64>,
+}
+
+/// Applies the page the host asks for inside the window the query itself
+/// selects. A page requests one document more than it shows, which tells
+/// whether another page follows.
+fn find_window(page_size: Option<u32>, page: u32, cursor: &CursorModifiers) -> FindWindow {
+    let pages_before = u64::from(page.max(1)) - 1;
+    let offset = page_size.map_or(0, |size| pages_before * u64::from(size));
+    let page_fetch = page_size.map(|size| u64::from(size) + 1);
+    let remaining = cursor.limit.map(|limit| limit.saturating_sub(offset));
+
+    FindWindow {
+        skip: cursor.skip.unwrap_or(0).saturating_add(offset),
+        fetch: match (page_fetch, remaining) {
+            (Some(page), Some(remaining)) => Some(page.min(remaining)),
+            (page, remaining) => page.or(remaining),
+        },
+    }
+}
+
+/// Splits the text after a call's `(` into its arguments and what follows the
+/// matching `)`. `None` when the call is never closed.
+fn split_call_args(s: &str) -> Option<(&str, &str)> {
     let mut depth = 0i32;
     let mut in_string = false;
     let mut escaped = false;
@@ -1023,7 +1166,7 @@ fn find_balanced_args(s: &str) -> Option<&str> {
             }
             ')' => {
                 if depth == 0 {
-                    return Some(&s[..i]);
+                    return Some((&s[..i], &s[i + 1..]));
                 }
                 if depth > 0 {
                     depth -= 1;
@@ -1032,7 +1175,7 @@ fn find_balanced_args(s: &str) -> Option<&str> {
             _ => {}
         }
     }
-    Some(s.trim())
+    None
 }
 
 /// Splits a string at top-level commas (not inside brackets/braces).
@@ -1166,7 +1309,8 @@ fn parse_create_collection(query: &str) -> Option<String> {
         .strip_prefix("createCollection")?
         .trim()
         .strip_prefix('(')?;
-    let name = find_balanced_args(args)?
+    let name = split_call_args(args)
+        .map_or(args, |(name, _)| name)
         .trim()
         .trim_matches(|c| c == '"' || c == '\'');
     if name.is_empty() {
@@ -1328,17 +1472,16 @@ async fn execute_query(
         return Ok(write_result(0));
     }
 
-    if let Some(parsed) = parse_shell_query(q) {
+    if let Some(parsed) = parse_shell_query(q)? {
         return dispatch_shell_query(client, db_name, parsed, limit, page).await;
     }
 
     if let Some(collection_name) = parse_sql_from_clause(q) {
         return execute_find(
-            client,
-            db_name,
-            &collection_name,
+            client.database(db_name).collection(&collection_name),
             doc! {},
             None,
+            &CursorModifiers::default(),
             limit,
             page,
         )
@@ -1369,11 +1512,27 @@ async fn dispatch_shell_query(
             } else {
                 None
             };
-            execute_find(client, db_name, coll, filter, projection, limit, page).await
+            execute_find(
+                client.database(db_name).collection(coll),
+                filter,
+                projection,
+                &parsed.cursor,
+                limit,
+                page,
+            )
+            .await
         }
         "findOne" => {
             let filter = parse_arg_as_doc(args.first())?;
-            execute_find(client, db_name, coll, filter, None, Some(1), 1).await
+            execute_find(
+                client.database(db_name).collection(coll),
+                filter,
+                None,
+                &parsed.cursor,
+                Some(1),
+                1,
+            )
+            .await
         }
         "aggregate" => {
             let pipeline = parse_arg_as_pipeline(args.first())?;
@@ -1533,39 +1692,40 @@ async fn dispatch_shell_query(
 }
 
 async fn execute_find(
-    client: &Client,
-    db_name: &str,
-    collection_name: &str,
+    collection: mongodb::Collection<Document>,
     filter: Document,
     projection: Option<Document>,
+    cursor_modifiers: &CursorModifiers,
     limit: Option<u32>,
     page: u32,
 ) -> Result<JsonValue, String> {
-    let db = client.database(db_name);
-    let collection: mongodb::Collection<Document> = db.collection(collection_name);
-
-    let page = if page == 0 { 1 } else { page };
-    let fetch_limit = limit.map(|l| (l + 1) as i64);
-    let skip = limit.map(|l| ((page - 1) * l) as u64).unwrap_or(0u64);
-
-    let mut options = FindOptions::builder().skip(skip).build();
-    if let Some(l) = fetch_limit {
-        options.limit = Some(l);
-    }
-    if let Some(proj) = projection {
-        options.projection = Some(proj);
-    }
-
-    let mut cursor = collection
-        .find(filter)
-        .with_options(options)
-        .await
-        .map_err(safe_mongo_error)?;
+    let page = page.max(1);
+    let window = find_window(limit, page, cursor_modifiers);
 
     let mut all_docs: Vec<Document> = Vec::new();
-    while let Some(result) = cursor.next().await {
-        let doc: Document = result.map_err(safe_mongo_error)?;
-        all_docs.push(doc);
+    // A page past the end of the query's own limit is empty. It must not reach
+    // the server, where a limit of 0 means "no limit".
+    if window.fetch != Some(0) {
+        let options = FindOptions::builder()
+            .skip(window.skip)
+            .limit(
+                window
+                    .fetch
+                    .map(|fetch| i64::try_from(fetch).unwrap_or(i64::MAX)),
+            )
+            .sort(cursor_modifiers.sort.clone())
+            .projection(projection)
+            .build();
+
+        let mut cursor = collection
+            .find(filter)
+            .with_options(options)
+            .await
+            .map_err(safe_mongo_error)?;
+        while let Some(result) = cursor.next().await {
+            let doc: Document = result.map_err(safe_mongo_error)?;
+            all_docs.push(doc);
+        }
     }
 
     let has_more = limit.map(|l| all_docs.len() > l as usize).unwrap_or(false);
@@ -2566,7 +2726,7 @@ mod tests {
             statement,
             "db.people.createIndex({\"name\": 1}, {\"name\": \"idx_name\", \"unique\": true})"
         );
-        assert!(parse_shell_query(&statement).is_some());
+        assert!(parse_shell_query(&statement).unwrap().is_some());
     }
 
     #[test]
@@ -2577,6 +2737,158 @@ mod tests {
         assert_eq!(
             strip_comment_lines("// note\ndb.people.find({})").trim(),
             "db.people.find({})"
+        );
+    }
+
+    fn shell(query: &str) -> ParsedShellQuery {
+        parse_shell_query(query)
+            .expect("the query should be accepted")
+            .expect("the query should be read as shell syntax")
+    }
+
+    #[test]
+    fn cursor_methods_chained_after_find_are_read() {
+        let parsed = shell(
+            "db.users.find({\"a\": \")\"}, {\"b\": 1})\n  .sort({\"z\": -1, \"a\": 1})\n  .skip(20)\n  .limit(5);",
+        );
+
+        assert_eq!(parsed.operation, "find");
+        assert_eq!(parsed.args, ["{\"a\": \")\"}", "{\"b\": 1}"]);
+        assert_eq!(
+            parsed.cursor,
+            CursorModifiers {
+                sort: Some(doc! { "z": -1_i64, "a": 1_i64 }),
+                skip: Some(20),
+                limit: Some(5),
+            }
+        );
+        // Sort precedence follows the order the user wrote.
+        let sort = parsed.cursor.sort.unwrap();
+        assert_eq!(sort.keys().collect::<Vec<_>>(), ["z", "a"]);
+    }
+
+    #[test]
+    fn a_find_without_cursor_methods_has_no_modifiers() {
+        assert_eq!(
+            shell("db.users.find({});").cursor,
+            CursorModifiers::default()
+        );
+    }
+
+    #[test]
+    fn a_zero_limit_means_no_limit_as_in_the_shell() {
+        assert_eq!(shell("db.users.find({}).limit(0)").cursor.limit, None);
+    }
+
+    #[test]
+    fn cursor_methods_that_only_format_the_result_are_accepted() {
+        for query in [
+            "db.users.find({}).toArray()",
+            "db.users.find({}).pretty()",
+            "db.users.aggregate([]).toArray()",
+        ] {
+            assert_eq!(shell(query).cursor, CursorModifiers::default(), "{query}");
+        }
+        assert_eq!(
+            shell("db.users.find({}).limit(3).toArray()").cursor.limit,
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn a_trailing_line_comment_is_not_part_of_the_statement() {
+        let parsed = shell("db.users.find({}) // everyone\n  .limit(5) // but only five");
+        assert_eq!(parsed.cursor.limit, Some(5));
+        assert_eq!(
+            shell("db.users.find({}).limit(5); // done").cursor.limit,
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn text_after_the_call_is_rejected_instead_of_ignored() {
+        for query in [
+            "db.users.find({}); db.users.drop()",
+            "db.users.find({}) db.users.drop()",
+            "db.users.deleteMany({\"a\": 1}).limit(1)",
+            "db.users.findOne({}).sort({\"a\": 1})",
+            "db.users.aggregate([]).limit(5)",
+            "db.users.find({}).count()",
+            "db.users.find({}).maxTimeMS(100)",
+            "db.users.find({}).limit",
+            "db.users.find({}).limit(5",
+        ] {
+            assert!(parse_shell_query(query).is_err(), "accepted: {query}");
+        }
+    }
+
+    #[test]
+    fn cursor_methods_with_unusable_arguments_are_rejected() {
+        for query in [
+            "db.users.find({}).limit()",
+            "db.users.find({}).limit(-1)",
+            "db.users.find({}).limit(\"5\")",
+            "db.users.find({}).limit(1, 2)",
+            "db.users.find({}).skip(1.5)",
+            "db.users.find({}).sort()",
+            "db.users.find({}).sort(\"name\")",
+            "db.users.find({}).toArray(1)",
+        ] {
+            assert!(parse_shell_query(query).is_err(), "accepted: {query}");
+        }
+    }
+
+    #[test]
+    fn an_unsupported_cursor_method_is_named_in_the_error() {
+        let error = parse_shell_query("db.users.find({}).maxTimeMS(100)").unwrap_err();
+        assert!(error.contains("maxTimeMS"), "{error}");
+        assert!(error.contains("sort"), "{error}");
+    }
+
+    fn window(
+        page_size: Option<u32>,
+        page: u32,
+        skip: u64,
+        limit: Option<u64>,
+    ) -> (u64, Option<u64>) {
+        let cursor = CursorModifiers {
+            sort: None,
+            skip: (skip > 0).then_some(skip),
+            limit,
+        };
+        let window = find_window(page_size, page, &cursor);
+        (window.skip, window.fetch)
+    }
+
+    #[test]
+    fn a_page_reads_one_extra_document_to_detect_the_next_page() {
+        assert_eq!(window(Some(100), 1, 0, None), (0, Some(101)));
+        assert_eq!(window(Some(100), 3, 0, None), (200, Some(101)));
+        assert_eq!(window(None, 1, 0, None), (0, None));
+        assert_eq!(window(Some(100), 0, 0, None), (0, Some(101)));
+    }
+
+    #[test]
+    fn the_limit_of_the_query_caps_the_pages() {
+        assert_eq!(window(Some(100), 1, 0, Some(5)), (0, Some(5)));
+        assert_eq!(window(None, 1, 0, Some(5)), (0, Some(5)));
+        assert_eq!(window(Some(10), 1, 0, Some(25)), (0, Some(11)));
+        assert_eq!(window(Some(10), 3, 0, Some(25)), (20, Some(5)));
+        // Past the end: zero documents, never "no limit".
+        assert_eq!(window(Some(10), 4, 0, Some(25)), (30, Some(0)));
+    }
+
+    #[test]
+    fn the_skip_of_the_query_is_added_to_the_page_offset() {
+        assert_eq!(window(Some(10), 2, 7, None), (17, Some(11)));
+        assert_eq!(window(None, 1, 7, Some(3)), (7, Some(3)));
+    }
+
+    #[test]
+    fn deep_pages_do_not_overflow() {
+        assert_eq!(
+            window(Some(u32::MAX), u32::MAX, 0, None).0,
+            (u64::from(u32::MAX) - 1) * u64::from(u32::MAX)
         );
     }
 }
