@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.0] - 2026-12-26
+
+### Bug Fixes
+
+- *(query)* Apply sort, skip and limit chained after find (#24) by @albertorizzi in [#24](https://github.com/TabularisDB/tabularis-mongodb-plugin/pull/24)
+- *(query)* Let the server page aggregation results (#27) by @albertorizzi in [#27](https://github.com/TabularisDB/tabularis-mongodb-plugin/pull/27)
+- *(query)* Apply or reject arguments instead of ignoring them (#29) by @albertorizzi in [#29](https://github.com/TabularisDB/tabularis-mongodb-plugin/pull/29)
+
+### Features
+
+- *(sessions)* Add MongoDB server sessions RPCs (#21) by @aaravmaloo in [#21](https://github.com/TabularisDB/tabularis-mongodb-plugin/pull/21)
+- *(query)* Let reads run without approval and in read-only mode (#25) by @albertorizzi in [#25](https://github.com/TabularisDB/tabularis-mongodb-plugin/pull/25)
+- Add an Amazon DocumentDB connection profile (#31) by @pippolino in [#31](https://github.com/TabularisDB/tabularis-mongodb-plugin/pull/31)
+- Add an authentication database field to the connection form (#32) by @pippolino in [#32](https://github.com/TabularisDB/tabularis-mongodb-plugin/pull/32)
 ## [0.2.2] - 2026-12-08
 
 ### Bug Fixes

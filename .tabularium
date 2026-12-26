@@ -1,7 +1,7 @@
 {
   "id": "mongodb-atlas",
   "name": "MongoDB",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "kind": "driver",
   "description": "MongoDB driver with support for Atlas (mongodb+srv) and Amazon DocumentDB",
   "icon": "https://raw.githubusercontent.com/TabularisDB/tabularis-mongodb-plugin/main/mongodb-logo.svg",
