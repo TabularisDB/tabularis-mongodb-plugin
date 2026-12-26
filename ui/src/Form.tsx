@@ -84,6 +84,11 @@ export default function Form({context: c}: {context: Context}) {
   return <section aria-label="MongoDB connection" className="mdb-connection">
     <style>{formStyles}</style>
     {choice('connection_profile', 'Connection profile', isDocumentDB ? 'documentdb' : 'mongodb', profiles)}
+    {!isDocumentDB && <>
+      {textField('auth_source', 'Authentication database', 'Optional')}
+      {hint(<>The database where the user was created, often <code>admin</code>. Set it if the login fails.
+        An <code>authSource</code> in the connection string wins.</>)}
+    </>}
     {isDocumentDB && <>
       {hint(<>Paste the cluster endpoint in the connection string, for example <code>mongodb://my-cluster.cluster-….docdb.amazonaws.com:27017/</code>.
         TLS, Amazon's certificates and <code>retryWrites=false</code> are set for you. Options you write in the connection string win.</>)}

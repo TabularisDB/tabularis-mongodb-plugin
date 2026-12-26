@@ -415,8 +415,32 @@ fn main() {
 // ---------------------------------------------------------------------------
 
 fn build_uri(params: &JsonValue) -> Result<String, String> {
-    let uri = build_base_uri(params)?;
+    let mut uri = build_base_uri(params)?;
+    if let Some(database) = form_auth_source(params)? {
+        if !uri_has_option(&uri, "authSource") {
+            append_uri_options(
+                &mut uri,
+                &format!("authSource={}", encode_uri_component(database)),
+            );
+        }
+    }
     apply_socks5_proxy(uri, params)
+}
+
+/// Adds `name=value` pairs, already encoded, to the options of a URI.
+fn append_uri_options(uri: &mut String, options: &str) {
+    match uri.find('?') {
+        Some(_) if uri.ends_with('?') || uri.ends_with('&') => {}
+        Some(_) => uri.push('&'),
+        None => {
+            let authority_start = uri.find("://").map(|index| index + 3).unwrap_or(0);
+            if !uri[authority_start..].contains('/') {
+                uri.push('/');
+            }
+            uri.push('?');
+        }
+    }
+    uri.push_str(options);
 }
 
 /// URI options that configure the driver's own SOCKS5 proxy.
@@ -472,22 +496,14 @@ fn apply_socks5_proxy(mut uri: String, params: &JsonValue) -> Result<String, Str
         ));
     }
 
-    match uri.find('?') {
-        Some(_) if uri.ends_with('?') || uri.ends_with('&') => {}
-        Some(_) => uri.push('&'),
-        None => {
-            let authority_start = uri.find("://").map(|index| index + 3).unwrap_or(0);
-            if !uri[authority_start..].contains('/') {
-                uri.push('/');
-            }
-            uri.push('?');
-        }
-    }
-    uri.push_str(&format!(
-        "proxyHost={}&proxyPort={}",
-        encode_uri_component(host),
-        port
-    ));
+    append_uri_options(
+        &mut uri,
+        &format!(
+            "proxyHost={}&proxyPort={}",
+            encode_uri_component(host),
+            port
+        ),
+    );
     if let Some((username, password)) = credentials {
         uri.push_str(&format!(
             "&proxyUsername={}&proxyPassword={}",
@@ -603,6 +619,15 @@ fn get_bool_param(params: &JsonValue, key: &str) -> Result<Option<bool>, String>
         Some(JsonValue::String(value)) if value.eq_ignore_ascii_case("false") => Ok(Some(false)),
         Some(_) => Err(format!("Parameter '{key}' must be a boolean")),
     }
+}
+
+/// The "Authentication database" of the connection form. The form only shows it
+/// for plain MongoDB, so a value left from there does not apply to DocumentDB.
+fn form_auth_source(params: &JsonValue) -> Result<Option<&str>, String> {
+    if documentdb::extra(params, "connection_profile")? == Some("documentdb") {
+        return Ok(None);
+    }
+    documentdb::extra(params, "auth_source")
 }
 
 fn append_query_options(uri: &mut String, params: &JsonValue) -> Result<(), String> {
@@ -2902,6 +2927,52 @@ mod tests {
             build_uri(&params).unwrap(),
             "mongodb://localhost:27017/finance?authSource=admin"
         );
+    }
+
+    #[test]
+    fn the_form_sets_the_authentication_database() {
+        let uri = |extra: JsonValue| {
+            build_uri(&json!({
+                "host": "localhost", "username": "app", "password": "pw",
+                "database": ["shop", "admin"], "extra": extra
+            }))
+            .unwrap()
+        };
+        let base = "mongodb://app:pw@localhost:27017/shop";
+
+        assert_eq!(uri(json!({})), base);
+        assert_eq!(uri(json!({"auth_source": "  "})), base);
+        assert_eq!(
+            uri(json!({"auth_source": " admin "})),
+            format!("{base}?authSource=admin")
+        );
+        assert_eq!(
+            uri(json!({"auth_source": "admin", "connection_profile": "documentdb"})),
+            base
+        );
+    }
+
+    #[test]
+    fn the_form_completes_a_connection_string_without_an_auth_source() {
+        let uri = |uri: &str| {
+            let params = json!({"connection_uri": uri, "extra": {"auth_source": "admin"}});
+            build_uri(&params).unwrap()
+        };
+
+        for (given, expected) in [
+            ("mongodb://u:p@h/shop", "mongodb://u:p@h/shop?authSource=admin"),
+            ("mongodb://u:p@h", "mongodb://u:p@h/?authSource=admin"),
+            (
+                "mongodb://u:p@h/shop?tls=true",
+                "mongodb://u:p@h/shop?tls=true&authSource=admin",
+            ),
+            (
+                "mongodb://u:p@h/shop?authsource=other",
+                "mongodb://u:p@h/shop?authsource=other",
+            ),
+        ] {
+            assert_eq!(uri(given), expected);
+        }
     }
 
     #[test]

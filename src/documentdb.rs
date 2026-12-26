@@ -105,7 +105,7 @@ fn aws_identity(params: &JsonValue) -> Result<AwsIdentity, String> {
 }
 
 /// Reads a field of the plugin's own form. Blank means not set.
-fn extra<'a>(params: &'a JsonValue, key: &str) -> Result<Option<&'a str>, String> {
+pub fn extra<'a>(params: &'a JsonValue, key: &str) -> Result<Option<&'a str>, String> {
     match params.get("extra").and_then(|extra| extra.get(key)) {
         None | Some(JsonValue::Null) => Ok(None),
         Some(JsonValue::String(value)) => Ok(Some(value.trim()).filter(|value| !value.is_empty())),

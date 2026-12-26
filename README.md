@@ -66,6 +66,8 @@ The plugin supports two connection formats:
 - **Full URI** — Pass `connection_uri` with either the `mongodb://` or `mongodb+srv://` scheme. The URI is forwarded to the official MongoDB driver, preserving Atlas DNS discovery, multiple hosts, replica-set settings, TLS settings, authentication options, and other query parameters. When present, the full URI takes precedence over legacy fields.
 - **Legacy fields** — Existing `host`, `port`, `user`, `password`, and `database` connection fields remain supported. The plugin assembles them into a standard MongoDB URI, so existing Tabularis connections continue to work.
 
+The server looks for the user in the database the URI names, or in the first selected one with the legacy fields. If the user was created in another database, often `admin`, set **Authentication database** in the connection form. An `authSource` in the URI wins.
+
 The selected database can be supplied by the request `schema`, by the connection's `database` field (as either a string or an array), or by the URI path. If none is provided, the plugin uses `admin`.
 
 Sending `connection_uri` requires the Tabularis host support introduced by [TabularisDB/tabularis#495](https://github.com/TabularisDB/tabularis/pull/495). Older Tabularis versions can continue to use the legacy connection fields.
