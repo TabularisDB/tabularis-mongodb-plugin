@@ -27,7 +27,15 @@ const pick = (name: string) => fireEvent.click(screen.getByRole('radio', {name})
 const isChecked = (name: string) => (screen.getByRole('radio', {name}) as HTMLInputElement).checked;
 
 describe('connection form', () => {
-  it('shows only the profile switch to MongoDB users and stores nothing by itself', () => {
+  it('takes the authentication database for MongoDB only', () => {
+    const state = setup();
+    fireEvent.change(screen.getByLabelText('Authentication database'), {target: {value: 'admin'}});
+    expect(state.extra).toEqual({auth_source: 'admin'});
+    pick('Amazon DocumentDB');
+    expect(screen.queryByLabelText('Authentication database')).toBeNull();
+  });
+
+  it('shows no DocumentDB settings to MongoDB users and stores nothing by itself', () => {
     const state = setup();
     expect(isChecked('MongoDB')).toBe(true);
     expect(screen.getAllByRole('radio')).toHaveLength(2);
