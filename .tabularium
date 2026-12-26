@@ -25,7 +25,8 @@
     "socks5_proxy": true,
     "identifier_quote": "`",
     "alter_primary_key": false,
-    "server_sessions": true
+    "server_sessions": true,
+    "server_session_cancel": true
   },
   "data_types": [
     {

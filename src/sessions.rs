@@ -14,6 +14,12 @@ use crate::safe_mongo_error;
 
 const OBSERVER_COMMENT: &str = "__tabularis_list_server_sessions__";
 
+/// Unique `appName` stamped onto this plugin process's MongoDB connections so
+/// `list_server_sessions` can flag our own operations with `is_current: true`.
+pub(crate) fn plugin_app_name() -> String {
+    format!("tabularis-mongodb-plugin-{}", std::process::id())
+}
+
 /// Active MongoDB operation mapped to the Tabularis host `ServerSession` contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerSession {
@@ -142,7 +148,7 @@ fn extract_duration_ms(doc: &Document) -> Option<u64> {
     None
 }
 
-fn is_observer_op(doc: &Document) -> bool {
+fn is_internal_or_monitoring_op(doc: &Document) -> bool {
     let Ok(cmd) = doc.get_document("command") else {
         return false;
     };
@@ -150,12 +156,19 @@ fn is_observer_op(doc: &Document) -> bool {
         return true;
     }
     cmd.contains_key("currentOp")
+        || cmd.contains_key("hello")
+        || cmd.contains_key("isMaster")
+        || cmd.contains_key("ismaster")
 }
 
-pub(crate) fn map_inprog_doc(doc: &Document) -> Option<ServerSession> {
-    if is_observer_op(doc) {
+pub(crate) fn map_inprog_doc(doc: &Document, own_app_name: Option<&str>) -> Option<ServerSession> {
+    if is_internal_or_monitoring_op(doc) {
         return None;
     }
+    // Internal server threads (FTDC, oplog applier, TTL monitor, etc.) have no
+    // client address; exclude them so users cannot attempt to stop them.
+    let host = non_empty(doc.get_str("client").ok())
+        .or_else(|| non_empty(doc.get_str("client_s").ok()))?;
     let id = format_opid(doc)?;
     let active = doc.get_bool("active").unwrap_or(false);
     let waiting_for_lock = doc.get_bool("waitingForLock").unwrap_or(false);
@@ -188,30 +201,33 @@ pub(crate) fn map_inprog_doc(doc: &Document) -> Option<ServerSession> {
         None
     };
 
-    let host =
-        non_empty(doc.get_str("client").ok()).or_else(|| non_empty(doc.get_str("client_s").ok()));
+    let is_current =
+        own_app_name.is_some_and(|expected| doc.get_str("appName").ok() == Some(expected));
 
     Some(ServerSession {
         id,
         user: extract_user(doc),
-        host,
+        host: Some(host),
         database: extract_database(doc),
         command,
         duration_ms: extract_duration_ms(doc),
         state,
         query,
-        is_current: false,
+        is_current,
     })
 }
 
-pub(crate) fn map_current_op_response(response: &Document) -> Vec<ServerSession> {
+pub(crate) fn map_current_op_response(
+    response: &Document,
+    own_app_name: Option<&str>,
+) -> Vec<ServerSession> {
     let Ok(inprog) = response.get_array("inprog") else {
         return Vec::new();
     };
     let mut sessions: Vec<ServerSession> = inprog
         .iter()
         .filter_map(Bson::as_document)
-        .filter_map(map_inprog_doc)
+        .filter_map(|doc| map_inprog_doc(doc, own_app_name))
         .collect();
     sessions.sort_by(|a, b| {
         b.duration_ms
@@ -221,7 +237,10 @@ pub(crate) fn map_current_op_response(response: &Document) -> Vec<ServerSession>
     sessions
 }
 
-pub async fn list_server_sessions(client: &Client) -> Result<JsonValue, String> {
+pub async fn list_server_sessions(
+    client: &Client,
+    own_app_name: Option<&str>,
+) -> Result<JsonValue, String> {
     let cmd = doc! {
         "currentOp": 1,
         "active": true,
@@ -232,7 +251,7 @@ pub async fn list_server_sessions(client: &Client) -> Result<JsonValue, String> 
         .run_command(cmd)
         .await
         .map_err(safe_mongo_error)?;
-    let sessions = map_current_op_response(&response);
+    let sessions = map_current_op_response(&response, own_app_name);
     serde_json::to_value(sessions).map_err(|e| format!("Failed to serialize sessions: {e}"))
 }
 
@@ -291,7 +310,8 @@ mod tests {
     }
 
     #[test]
-    fn maps_current_op_response_excludes_observer_and_handles_idle_ops() {
+    fn maps_current_op_response_excludes_internal_monitoring_and_marks_current() {
+        let own_app = "tabularis-mongodb-plugin-999";
         let response = doc! {
             "inprog": [
                 {
@@ -300,8 +320,25 @@ mod tests {
                     "op": "command",
                     "ns": "admin.$cmd",
                     "client": "127.0.0.1:50000",
+                    "appName": own_app,
                     "microsecs_running": 1500_i64,
                     "command": { "currentOp": 1, "active": true, "comment": OBSERVER_COMMENT }
+                },
+                {
+                    "opid": 101,
+                    "active": true,
+                    "op": "command",
+                    "ns": "admin.$cmd",
+                    "client": "127.0.0.1:50001",
+                    "appName": own_app,
+                    "command": { "hello": 1, "maxAwaitTimeMS": 10000 }
+                },
+                {
+                    "opid": 102,
+                    "active": true,
+                    "op": "none",
+                    "desc": "OplogApplier-0",
+                    "ns": "local.oplog.rs"
                 },
                 {
                     "opid": 200,
@@ -315,6 +352,16 @@ mod tests {
                     "command": { "find": "orders", "$db": "shop" }
                 },
                 {
+                    "opid": 250,
+                    "active": true,
+                    "op": "query",
+                    "ns": "shop.users",
+                    "client": "127.0.0.1:54325",
+                    "appName": own_app,
+                    "microsecs_running": 1_000_000_i64,
+                    "command": { "find": "users", "$db": "shop" }
+                },
+                {
                     "opid": "shard01:300",
                     "active": false,
                     "op": "none",
@@ -325,8 +372,8 @@ mod tests {
             ]
         };
 
-        let sessions = map_current_op_response(&response);
-        assert_eq!(sessions.len(), 2);
+        let sessions = map_current_op_response(&response, Some(own_app));
+        assert_eq!(sessions.len(), 3);
 
         assert_eq!(sessions[0].id, "200");
         assert_eq!(sessions[0].user, "alice");
@@ -338,11 +385,16 @@ mod tests {
         assert!(sessions[0].query.as_deref().unwrap().contains("orders"));
         assert!(!sessions[0].is_current);
 
+        // Plugin's own non-monitoring operation is marked is_current=true.
+        assert_eq!(sessions[1].id, "250");
+        assert!(sessions[1].is_current);
+
         // Idle op has command=None and query=None so Active-only filter excludes it.
-        assert_eq!(sessions[1].id, "shard01:300");
-        assert_eq!(sessions[1].command, None);
-        assert_eq!(sessions[1].query, None);
-        assert_eq!(sessions[1].state.as_deref(), Some("idle"));
+        assert_eq!(sessions[2].id, "shard01:300");
+        assert_eq!(sessions[2].command, None);
+        assert_eq!(sessions[2].query, None);
+        assert_eq!(sessions[2].state.as_deref(), Some("idle"));
+        assert!(!sessions[2].is_current);
     }
 
     #[test]
@@ -350,5 +402,9 @@ mod tests {
         let manifest: JsonValue =
             serde_json::from_str(include_str!("../.tabularium")).expect("valid .tabularium");
         assert_eq!(manifest["capabilities"]["server_sessions"], json!(true));
+        assert_eq!(
+            manifest["capabilities"]["server_session_cancel"],
+            json!(true)
+        );
     }
 }

@@ -2,7 +2,10 @@ mod sessions;
 
 use bson::{doc, Bson, Document};
 use futures::StreamExt;
-use mongodb::{options::FindOptions, Client};
+use mongodb::{
+    options::{ClientOptions, FindOptions},
+    Client,
+};
 use serde_json::{json, Value as JsonValue};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
@@ -18,6 +21,7 @@ fn main() {
     let rt = tokio::runtime::Runtime::new().expect("Failed to create Tokio runtime");
     let stdin = io::stdin();
     let mut stdout = io::stdout();
+    let own_app_name = sessions::plugin_app_name();
     let mut clients: HashMap<String, Client> = HashMap::new();
 
     for line in stdin.lock().lines() {
@@ -78,20 +82,28 @@ fn main() {
             }
         };
 
+        if method == "terminate_server_session" {
+            send_error(
+                &mut stdout,
+                id,
+                -32601,
+                "MongoDB does not support terminating a client session; use cancel_server_session to stop an active operation with killOp",
+            );
+            continue;
+        }
+
         let pending_op_id = match method.as_str() {
-            "cancel_server_session" | "terminate_server_session" => {
-                match sessions::extract_op_id_param(params) {
-                    Ok(op_id) => Some(op_id),
-                    Err(error) => {
-                        send_error(&mut stdout, id, -32602, &error);
-                        continue;
-                    }
+            "cancel_server_session" => match sessions::extract_op_id_param(params) {
+                Ok(op_id) => Some(op_id),
+                Err(error) => {
+                    send_error(&mut stdout, id, -32602, &error);
+                    continue;
                 }
-            }
+            },
             _ => None,
         };
 
-        let client = match get_or_create_client(&rt, &mut clients, &uri) {
+        let client = match get_or_create_client(&rt, &mut clients, &uri, &own_app_name) {
             Ok(c) => c,
             Err(e) => {
                 send_error(
@@ -332,11 +344,13 @@ fn main() {
                     "MongoDB does not support foreign key constraints",
                 );
             }
-            "list_server_sessions" => match rt.block_on(sessions::list_server_sessions(client)) {
-                Ok(v) => send_success(&mut stdout, id, v),
-                Err(e) => send_error(&mut stdout, id, -32025, &e),
-            },
-            "cancel_server_session" | "terminate_server_session" => {
+            "list_server_sessions" => {
+                match rt.block_on(sessions::list_server_sessions(client, Some(&own_app_name))) {
+                    Ok(v) => send_success(&mut stdout, id, v),
+                    Err(e) => send_error(&mut stdout, id, -32025, &e),
+                }
+            }
+            "cancel_server_session" => {
                 let op_id = pending_op_id.expect("validated before connecting");
                 match rt.block_on(sessions::kill_server_session(client, &op_id)) {
                     Ok(v) => send_success(&mut stdout, id, v),
@@ -775,9 +789,21 @@ fn get_or_create_client<'a>(
     rt: &tokio::runtime::Runtime,
     clients: &'a mut HashMap<String, Client>,
     uri: &str,
+    own_app_name: &str,
 ) -> Result<&'a Client, String> {
     if !clients.contains_key(uri) {
-        let client = rt.block_on(Client::with_uri_str(uri)).map_err(|error| {
+        let mut options = rt
+            .block_on(async { ClientOptions::parse(uri).await })
+            .map_err(|error| {
+                format!(
+                    "Failed to parse MongoDB connection options: {}",
+                    safe_mongo_error(error)
+                )
+            })?;
+        if options.app_name.is_none() {
+            options.app_name = Some(own_app_name.to_string());
+        }
+        let client = Client::with_options(options).map_err(|error| {
             format!(
                 "Failed to create MongoDB client: {}",
                 safe_mongo_error(error)
