@@ -1,4 +1,9 @@
+mod aws;
+mod documentdb;
+mod legacy;
+mod requests;
 mod sessions;
+mod tunnel;
 
 use bson::{doc, Bson, Document};
 use futures::StreamExt;
@@ -19,12 +24,12 @@ const SAMPLE_SIZE: i64 = 100;
 
 fn main() {
     let rt = tokio::runtime::Runtime::new().expect("Failed to create Tokio runtime");
-    let stdin = io::stdin();
+    let requests = requests::take_stdin().expect("Failed to read standard input");
     let mut stdout = io::stdout();
     let own_app_name = sessions::plugin_app_name();
-    let mut clients: HashMap<String, Client> = HashMap::new();
+    let mut clients: HashMap<ClientKey, Client> = HashMap::new();
 
-    for line in stdin.lock().lines() {
+    for line in io::BufReader::new(requests).lines() {
         let line = match line {
             Ok(l) => l,
             Err(e) => {
@@ -110,7 +115,26 @@ fn main() {
             _ => None,
         };
 
-        let client = match get_or_create_client(&rt, &mut clients, &uri, &own_app_name) {
+        let documentdb = match documentdb::profile(conn_params, &uri) {
+            Ok(profile) => profile,
+            Err(error) => {
+                send_error(&mut stdout, id, -32602, &error);
+                continue;
+            }
+        };
+        // Failures of a DocumentDB connection get a hint where one helps.
+        let send_error =
+            |stdout: &mut io::Stdout, id: JsonValue, code: i32, message: &str| match &documentdb {
+                Some(profile) => send_error(
+                    stdout,
+                    id,
+                    code,
+                    &documentdb::explain(profile, message.to_string()),
+                ),
+                None => send_error(stdout, id, code, message),
+            };
+
+        let client = match get_or_create_client(&rt, &mut clients, &uri, &own_app_name, &documentdb) {
             Ok(c) => c,
             Err(e) => {
                 send_error(
@@ -799,13 +823,19 @@ fn safe_mongo_error(error: impl std::fmt::Display) -> String {
     mask_mongo_uri(&error.to_string())
 }
 
+/// What makes two requests share a client: the URI and, for a DocumentDB
+/// connection, its profile.
+type ClientKey = (String, Option<documentdb::Profile>);
+
 fn get_or_create_client<'a>(
     rt: &tokio::runtime::Runtime,
-    clients: &'a mut HashMap<String, Client>,
+    clients: &'a mut HashMap<ClientKey, Client>,
     uri: &str,
     own_app_name: &str,
+    documentdb: &Option<documentdb::Profile>,
 ) -> Result<&'a Client, String> {
-    if !clients.contains_key(uri) {
+    let key = (uri.to_string(), documentdb.clone());
+    if !clients.contains_key(&key) {
         let mut options = rt
             .block_on(async { ClientOptions::parse(uri).await })
             .map_err(|error| {
@@ -818,16 +848,16 @@ fn get_or_create_client<'a>(
             options.app_name = Some(own_app_name.to_string());
         }
         let client = rt
-            .block_on(async { Client::with_options(options) })
-            .map_err(|error| {
-                format!(
-                    "Failed to create MongoDB client: {}",
-                    safe_mongo_error(error)
-                )
-            })?;
-        clients.insert(uri.to_string(), client);
+            .block_on(async {
+                match documentdb {
+                    Some(profile) => documentdb::connect(options, profile).await,
+                    None => Client::with_options(options).map_err(safe_mongo_error),
+                }
+            })
+            .map_err(|error| format!("Failed to create MongoDB client: {error}"))?;
+        clients.insert(key.clone(), client);
     }
-    Ok(clients.get(uri).unwrap())
+    Ok(clients.get(&key).unwrap())
 }
 
 // ---------------------------------------------------------------------------
@@ -1710,7 +1740,11 @@ fn shell_query_kind(parsed: &ParsedShellQuery) -> &'static str {
     let args = &parsed.args;
     // Arguments go through the parsers the execution uses.
     let is_read = match parsed.operation.as_str() {
-        "find" | "findOne" => is_read_document(args.first()) && is_read_document(args.get(1)),
+        "find" | "findOne" => {
+            is_read_document(args.first())
+                && is_read_document(args.get(1))
+                && !parsed.cursor.sort.as_ref().is_some_and(runs_javascript)
+        }
         "count" | "countDocuments" => is_read_document(args.first()),
         "estimatedDocumentCount" => true,
         "aggregate" => match parse_arg_as_pipeline(args.first()) {
@@ -3146,9 +3180,15 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         let mut clients = HashMap::new();
         let uri = "mongodb://127.0.0.1:27017/admin";
-        let _ = get_or_create_client(&rt, &mut clients, uri, "tabularis-mongodb-plugin-test")
-            .expect("client creation must run inside the Tokio runtime");
-        assert!(clients.contains_key(uri));
+        let _ = get_or_create_client(
+            &rt,
+            &mut clients,
+            uri,
+            "tabularis-mongodb-plugin-test",
+            &None,
+        )
+        .expect("client creation must run inside the Tokio runtime");
+        assert!(clients.contains_key(&(uri.to_string(), None)));
     }
 
     fn shell(query: &str) -> ParsedShellQuery {
@@ -3384,6 +3424,8 @@ mod tests {
             "unknown",
             &[
                 "db.users.find({\"$where\": \"sleep(1000)\"})",
+                "db.users.find({}).sort({\"$where\": \"1\"})",
+                "db.users.find({}).sort({\"a\": {\"$function\": {\"body\": \"f\"}}})",
                 "db.users.countDocuments({\"$or\": [{\"$where\": \"true\"}]})",
                 "db.users.find({}, {\"x\": {\"$function\": {\"body\": \"f\", \"args\": [], \"lang\": \"js\"}}})",
                 "db.users.aggregate([{\"$group\": {\"_id\": null, \"x\": {\"$accumulator\": {}}}}])",

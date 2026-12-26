@@ -7,8 +7,8 @@
   <br/>
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/TabularisDB/tabularis-mongodb-plugin/main/assets/mongodb-banner-dark.png" />
-    <img src="https://raw.githubusercontent.com/TabularisDB/tabularis-mongodb-plugin/main/assets/mongodb-banner-light.png" alt="Native MongoDB support" width="600" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/TabularisDB/tabularis-mongodb-plugin/main/assets/mongodb-documentdb-banner-dark.png" />
+    <img src="https://raw.githubusercontent.com/TabularisDB/tabularis-mongodb-plugin/main/assets/mongodb-documentdb-banner-light.png" alt="MongoDB and Amazon DocumentDB" width="600" />
   </picture>
 </div>
 
@@ -22,9 +22,9 @@
 
 </p>
 
-A [MongoDB](https://www.mongodb.com/) plugin for [Tabularis](https://github.com/debba/tabularis), the lightweight database management tool.
+A [MongoDB](https://www.mongodb.com/) and [Amazon DocumentDB](https://aws.amazon.com/documentdb/) plugin for [Tabularis](https://github.com/debba/tabularis), the lightweight database management tool.
 
-This plugin enables Tabularis to connect to any MongoDB instance and provides collection browsing, document-level CRUD, index management, and aggregation pipeline execution through a JSON-RPC 2.0 over stdio interface.
+This plugin enables Tabularis to connect to any MongoDB instance, MongoDB Atlas and Amazon DocumentDB 4.0 or later, and provides collection browsing, document-level CRUD, index management, and aggregation pipeline execution through a JSON-RPC 2.0 over stdio interface.
 
 **Discord** - [Join our discord server](https://discord.com/invite/K2hmhfHRSt) and chat with the maintainers.
 
@@ -33,6 +33,7 @@ This plugin enables Tabularis to connect to any MongoDB instance and provides co
 - [Features](#features)
 - [Connection Configuration](#connection-configuration)
   - [SSH tunnels](#ssh-tunnels)
+  - [Amazon DocumentDB](#amazon-documentdb)
 - [Supported MongoDB Data Types](#supported-mongodb-data-types)
 - [Installation](#installation)
   - [Automatic (via Tabularis)](#automatic-via-tabularis)
@@ -48,6 +49,7 @@ This plugin enables Tabularis to connect to any MongoDB instance and provides co
 ## Features
 
 - **Connection** — Connect through legacy host/port fields or a full `mongodb://` or `mongodb+srv://` URI, including MongoDB Atlas, replica sets, multi-host deployments, and driver options.
+- **Amazon DocumentDB** — A connection profile with TLS, Amazon's certificates and AWS IAM authentication, directly or through SSH and AWS SSM.
 - **Collection Browsing** — List databases, collections, and infer schema by sampling documents.
 - **Schema Inference** — Automatically detects field names and BSON types by sampling up to 100 documents per collection.
 - **Index Inspection** — List collection indexes with name, columns, uniqueness, and primary flag.
@@ -77,6 +79,99 @@ Limitations:
 - **SRV and TXT lookups stay local.** For `mongodb+srv://`, the driver resolves the SRV and TXT records with the local DNS resolver before it connects. If those records are only published inside the private network, discovery fails; use a `mongodb://` seed list instead.
 - **Proxy options in the URI conflict with SSH.** If the URI already sets `proxyHost`, `proxyPort`, `proxyUsername` or `proxyPassword` while SSH is enabled, the connection fails with an error instead of bypassing the tunnel. Remove the proxy options or disable SSH.
 
+### Amazon DocumentDB
+
+Paste the cluster endpoint as the connection string and choose **Amazon DocumentDB**
+under **Connection profile**:
+
+```text
+mongodb://my-cluster.cluster-abc123.eu-west-1.docdb.amazonaws.com:27017/shop
+```
+
+Enter the **Database username** and **Database password** in the form: Tabularis stores
+the password in the system keychain, and special characters need no encoding. This needs
+Tabularis 0.36.0 or later. A username and password in the connection string also work;
+the form fields win when you fill them in.
+
+<img src="https://raw.githubusercontent.com/TabularisDB/tabularis-mongodb-plugin/main/assets/documentdb-connection.png" alt="Connection form with the Amazon DocumentDB profile, AWS IAM authentication and a named AWS profile" width="700" />
+
+The profile sets what DocumentDB needs and the connection string leaves out:
+
+| Setting | Value | Why |
+|---|---|---|
+| `tls` | `true` | Clusters require TLS by default |
+| `tlsCAFile` | Amazon's certificate bundle, included in the plugin | The certificates are signed by Amazon's own authority |
+| `retryWrites` | `false` | Before 8.0.2, updating or deleting one document fails with it on |
+
+Options you write in the connection string win. If TLS is turned off on your cluster,
+add `tls=false`. `replicaSet` and `readPreference`
+are not set: add them there if you need them. If every host ends in
+`.docdb.amazonaws.com`, the settings also apply without choosing the profile.
+
+#### AWS IAM authentication
+
+Choose **AWS IAM** and leave the username and password out of the connection string.
+
+- **Named AWS profile** reads a profile from your AWS configuration, including IAM
+  Identity Center (SSO), AssumeRole and `credential_process` profiles. For SSO, run
+  `aws sso login --profile <name>` first.
+- **Temporary AWS credentials** takes an access key ID, a secret access key and a
+  session token. Tabularis stores them in the system keychain. This needs
+  Tabularis 0.36.0 or later.
+
+IAM authentication needs an instance-based cluster with engine 5.0. Create the
+database user in `$external`, connected as the primary user:
+
+```js
+use $external
+db.createUser({
+  user: "arn:aws:iam::123456789012:role/my-role",
+  mechanisms: ["MONGODB-AWS"],
+  roles: [{ role: "readWrite", db: "shop" }]
+})
+```
+
+For an IAM Identity Center role, leave the path out of the ARN. Use
+`arn:aws:iam::123456789012:role/AWSReservedSSO_<name>_<id>`, not
+`role/aws-reserved/sso.amazonaws.com/...`: with the path, the login fails with
+`Authentication failed`.
+
+#### Reaching the cluster
+
+Clusters are only reachable from inside their VPC. Besides a VPN, **Connect via**
+offers:
+
+- **SSH** — as described in [SSH tunnels](#ssh-tunnels).
+- **AWS SSM** and **Kubernetes** — Tabularis forwards a local port to the endpoint in
+  the connection string. The plugin sends every connection through that port and still
+  checks the certificate against the name of the cluster. It talks to that endpoint
+  only: extra hosts, `replicaSet`, `directConnection` and proxy options are ignored.
+  Kubernetes uses the same mechanism as SSM but has not been tested.
+
+These two routes work with the Amazon DocumentDB profile only.
+
+If your VPN or your own tunnel gives access to the cluster endpoint but not to the
+instances behind it, add `directConnection=true` to the connection string.
+
+#### Supported versions
+
+| Engine | Status |
+|---|---|
+| 8.0 | Tested on 8.0.2 with a username and password |
+| 5.0 | Tested on 5.0.0, including IAM |
+| 4.0 | Tested on 4.0.0 with a username and password. See the note below |
+| 3.6 | Not supported |
+| Elastic clusters | Not tested |
+
+The MongoDB driver no longer accepts the protocol version engine 4.0 reports, although
+the server understands every command this plugin sends. For 4.0 only, the plugin opens
+the encrypted connection itself, checks the certificate, and corrects that number.
+`tlsInsecure`, `tlsAllowInvalidCertificates` and `tlsCertificateKeyFile` are refused there.
+
+The server rejects what an engine version lacks. On 4.0 and 5.0 that includes `$facet`,
+`$merge`, `$unionWith`, `$vectorSearch` and correlated `$lookup`. See
+[Supported MongoDB APIs](https://docs.aws.amazon.com/documentdb/latest/devguide/mongo-apis.html).
+
 ## Supported MongoDB Data Types
 
 | Category | Types |
@@ -97,7 +192,7 @@ If your version of Tabularis supports plugin management, the MongoDB plugin can 
 
 1. Download the latest release for your platform from the [Releases page](https://github.com/debba/tabularis-mongodb-plugin/releases).
 2. Extract the archive.
-3. Copy `tabularis-mongodb-plugin` (or `tabularis-mongodb-plugin.exe` on Windows) and `.tabularium` into the Tabularis plugins directory:
+3. Copy `tabularis-mongodb-plugin` (or `tabularis-mongodb-plugin.exe` on Windows), `.tabularium` and the `ui` folder into the Tabularis plugins directory:
 
 | OS | Plugins Directory |
 |---|---|
@@ -115,7 +210,7 @@ The plugin is a standalone Rust binary that communicates with Tabularis through 
 2. Requests are sent as newline-delimited JSON-RPC messages to the plugin's `stdin`.
 3. The plugin connects to MongoDB using the official Rust driver and writes responses to `stdout`.
 
-Connection state is pooled per URI — the same `Client` instance is reused for all operations within a session.
+Connection state is pooled per URI and DocumentDB profile — the same `Client` instance is reused for all operations within a session.
 
 ## Query Syntax
 
@@ -235,6 +330,15 @@ cargo build --release
 
 The binary will be located at `target/release/tabularis-mongodb-plugin`.
 
+The connection form is a separate module and needs [Node.js](https://nodejs.org/) 24:
+
+```bash
+cd ui
+npm ci
+npm test
+npm run build
+```
+
 ### Install Locally
 
 A convenience script is provided to build and copy the plugin to the Tabularis plugins directory:
@@ -277,6 +381,10 @@ echo '{"jsonrpc":"2.0","method":"test_connection","params":{"params":{"host":"lo
 - **Serialization:** serde + serde_json + bson
 - **Async runtime:** tokio
 - **Protocol:** JSON-RPC 2.0 over stdio
+
+## Image credits
+
+See [assets/NOTICE.md](assets/NOTICE.md) for the logos.
 
 ## [Changelog](./CHANGELOG.md)
 

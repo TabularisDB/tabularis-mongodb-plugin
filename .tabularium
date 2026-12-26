@@ -1,9 +1,9 @@
 {
   "id": "mongodb-atlas",
-  "name": "MongoDB Atlas",
+  "name": "MongoDB",
   "version": "0.2.2",
   "kind": "driver",
-  "description": "MongoDB NoSQL database driver with Atlas (mongodb+srv) support",
+  "description": "MongoDB driver with support for Atlas (mongodb+srv) and Amazon DocumentDB",
   "icon": "https://raw.githubusercontent.com/TabularisDB/tabularis-mongodb-plugin/main/mongodb-logo.svg",
   "engine": "mongodb",
   "paradigms": [
@@ -22,6 +22,21 @@
       "mongodb",
       "mongodb+srv"
     ],
+    "connection_string_example": "mongodb://user:password@localhost:27017/database",
+    "connection_string_examples": [
+      {
+        "label": "MongoDB",
+        "value": "mongodb://user:password@localhost:27017/database"
+      },
+      {
+        "label": "MongoDB Atlas",
+        "value": "mongodb+srv://user:password@cluster.example.mongodb.net/database"
+      },
+      {
+        "label": "Amazon DocumentDB",
+        "value": "mongodb://cluster.cluster-example.eu-west-1.docdb.amazonaws.com:27017/database"
+      }
+    ],
     "socks5_proxy": true,
     "query_classification": true,
     "read_only_queries": true,
@@ -30,6 +45,14 @@
     "server_sessions": true,
     "server_session_cancel": true
   },
+  "ui_extensions": [
+    {
+      "slot": "connection-modal.extra_fields",
+      "module": "ui/dist/index.js",
+      "api_version": "0.4.1",
+      "driver": "mongodb-atlas"
+    }
+  ],
   "data_types": [
     {
       "name": "String",
