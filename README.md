@@ -130,6 +130,9 @@ db.users.find({"age": {"$gt": 18}})
 // Find with projection
 db.users.find({"active": true}, {"name": 1, "email": 1})
 
+// Sort, skip and limit
+db.users.find({"active": true}).sort({"created_at": -1, "name": 1}).skip(20).limit(10)
+
 // Find first match
 db.orders.findOne({"status": "pending"})
 
@@ -155,6 +158,11 @@ db.orders.drop()
 ```
 
 Arguments are parsed as strict JSON, so keys and string values need double quotes.
+
+`.sort()`, `.skip()` and `.limit()` can follow a `find(...)`; result pages stay
+inside the window they select. `.toArray()` and `.pretty()` are accepted and change
+nothing. Any other text after the call, including a second statement, is an error
+and nothing is run. To sort or limit an aggregation, use pipeline stages.
 
 ### SQL-like (for table browsing)
 
