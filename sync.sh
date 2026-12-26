@@ -47,12 +47,20 @@ if [[ -f "$plugin_src/Cargo.toml" ]]; then
   cargo build --release --manifest-path "$plugin_src/Cargo.toml"
 fi
 
+# Build the connection form
+echo "  Building the connection form (npm run build)..."
+(cd "$plugin_src/ui" && npm ci && npm run build)
+
 dest_dir="$PLUGINS_DIR/$plugin_id"
 mkdir -p "$dest_dir"
 
 # Copy manifest
 cp "$manifest" "$dest_dir/.tabularium"
 echo "  Copied .tabularium"
+
+mkdir -p "$dest_dir/ui/dist"
+cp "$plugin_src/ui/dist/index.js" "$dest_dir/ui/dist/"
+echo "  Copied the connection form"
 
 # Find and copy the compiled executable
 # Look in the plugin's own target/release first, then the workspace target/release
