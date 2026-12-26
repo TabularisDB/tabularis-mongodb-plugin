@@ -23,6 +23,8 @@
       "mongodb+srv"
     ],
     "socks5_proxy": true,
+    "query_classification": true,
+    "read_only_queries": true,
     "identifier_quote": "`",
     "alter_primary_key": false,
     "server_sessions": true,

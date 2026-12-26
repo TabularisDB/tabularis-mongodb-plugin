@@ -171,6 +171,23 @@ The plugin automatically converts this to `find({})` on the named collection.
 Deleting a collection from the explorer sends `DROP TABLE collection_name`, which
 the plugin runs as a collection drop.
 
+### Read-only mode and MCP approval
+
+The plugin tells Tabularis what each query does (`classify_query`), so plain reads
+run over MCP without approval and work on a connection in **Read-only mode**:
+
+| Kind | Queries |
+|---|---|
+| `select` | `find`, `findOne`, `count`, `countDocuments`, `estimatedDocumentCount`, `aggregate` made only of known reading stages, `SELECT * FROM collection` |
+| `write` | inserts, updates, replaces, deletes, `aggregate` with `$out` or `$merge` |
+| `ddl` | `createCollection`, `createIndex`, `dropIndex`, `drop`, `DROP TABLE` |
+| `unknown` | anything else: text that cannot be parsed, more than one statement, stages not known to be reads, server-side JavaScript (`$where`, `$function`, `$accumulator`) |
+
+MongoDB has no read-only session, so `execute_read_only_query` enforces this in the
+plugin: it refuses every statement that is not a `select`, and the statement it
+checked is the one it runs. For a guarantee from the server itself, connect with a
+user that only has the `read` role.
+
 ## Supported Operations
 
 | Method | Description |
@@ -183,6 +200,8 @@ the plugin runs as a collection drop.
 | `get_foreign_keys` | Returns `[]` (no FK constraints in MongoDB) |
 | `get_indexes` | List indexes for a collection |
 | `execute_query` | Run shell-syntax read and write commands with pagination |
+| `execute_read_only_query` | Run a query only if it is a read |
+| `classify_query` | Report whether a query is a `select`, `write`, `ddl` or `unknown` |
 | `insert_record` | Insert a new document |
 | `update_record` | Update a single field, located by the primary key map sent by the host |
 | `delete_record` | Delete a document, located by the primary key map sent by the host |
