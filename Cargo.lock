@@ -2442,7 +2442,7 @@ dependencies = [
 
 [[package]]
 name = "tabularis-mongodb-plugin"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "aws-config",
  "aws-credential-types",
