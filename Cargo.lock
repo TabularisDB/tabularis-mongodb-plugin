@@ -2447,14 +2447,17 @@ dependencies = [
  "aws-config",
  "aws-credential-types",
  "bson",
+ "fast-socks5",
  "futures",
  "libc",
  "log",
  "mongodb",
  "serde",
  "serde_json",
+ "socket2 0.6.5",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "windows-sys 0.61.2",
 ]
 

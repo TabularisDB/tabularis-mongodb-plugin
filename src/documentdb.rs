@@ -6,11 +6,17 @@
 //! out; anything written there wins.
 
 use crate::aws::{self, AwsIdentity};
-use crate::tunnel;
-use mongodb::options::{AuthMechanism, ClientOptions, Credential, Socks5Proxy, Tls, TlsOptions};
+use crate::legacy;
+use crate::tunnel::{Mode, Proxy, Route};
+use bson::doc;
+use mongodb::options::{AuthMechanism, ClientOptions, Credential, Tls, TlsOptions};
 use mongodb::Client;
 use serde_json::Value as JsonValue;
 use std::io::Write;
+use std::sync::Arc;
+use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer};
+use tokio_rustls::rustls::{crypto::ring, ClientConfig, RootCertStore};
+use tokio_rustls::TlsConnector;
 
 /// Certificate authorities for Amazon RDS and DocumentDB in every commercial
 /// region, from <https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem>.
@@ -126,6 +132,31 @@ fn hosts(uri: &str) -> impl Iterator<Item = &str> {
 
 /// Opens a client with the DocumentDB defaults.
 pub async fn connect(mut options: ClientOptions, profile: &Profile) -> Result<Client, String> {
+    apply_login(&mut options, &profile.auth).await?;
+    let (client, proxy) = open(options.clone(), profile.tunnel).await?;
+
+    // The version of the server is only known once it answers.
+    let admin = client.database("admin");
+    let mut ping = admin.run_command(doc! { "ping": 1 });
+    if let Some(criteria) = options.selection_criteria.clone() {
+        ping = ping.selection_criteria(criteria);
+    }
+    let Err(error) = ping.await.map_err(crate::safe_mongo_error) else {
+        return Ok(client);
+    };
+    if let Some(proxy) = proxy {
+        proxy.stop();
+    }
+    if error.contains(&format!("reports wire version {},", legacy::REPORTED)) {
+        return connect_legacy(options, profile).await;
+    }
+    Err(error)
+}
+
+async fn open(
+    mut options: ClientOptions,
+    tunnel: Option<u16>,
+) -> Result<(Client, Option<Proxy>), String> {
     // The driver reads certificate authorities from a file only, and does so
     // while the client is created: the file can go away right after.
     let bundle = if apply_defaults(&mut options) {
@@ -133,10 +164,58 @@ pub async fn connect(mut options: ClientOptions, profile: &Profile) -> Result<Cl
     } else {
         None
     };
-    if let Some(port) = profile.tunnel {
-        use_tunnel(&mut options, port).await?;
+    let proxy = match tunnel {
+        Some(port) => Some(use_proxy(&mut options, Route::Port(port), Mode::Untouched).await?),
+        None => None,
+    };
+    let client = Client::with_options(options).map_err(crate::safe_mongo_error);
+    drop(bundle);
+    Ok((client?, proxy))
+}
+
+/// Connects to engine 4.0 through the relay in [`legacy`].
+async fn connect_legacy(mut options: ClientOptions, profile: &Profile) -> Result<Client, String> {
+    apply_defaults(&mut options);
+    let security = match options.tls.replace(Tls::Disabled) {
+        Some(Tls::Enabled(tls)) => Some(tls_connector(&tls)?),
+        _ => None,
+    };
+    let route = match (profile.tunnel, options.socks5_proxy.take()) {
+        (Some(port), _) => Route::Port(port),
+        (None, Some(proxy)) => Route::Proxy(proxy),
+        (None, None) => Route::Direct,
+    };
+    use_proxy(&mut options, route, Mode::Legacy(security)).await?;
+    Client::with_options(options).map_err(crate::safe_mongo_error)
+}
+
+/// The same checks as the driver: the certificate must be valid for the host.
+fn tls_connector(options: &TlsOptions) -> Result<TlsConnector, String> {
+    if options.allow_invalid_certificates == Some(true) || options.cert_key_file_path.is_some() {
+        return Err(
+            "With engine 4.0 the plugin does not support tlsInsecure, tlsAllowInvalidCertificates or \
+                    tlsCertificateKeyFile"
+                .to_string(),
+        );
     }
-    match &profile.auth {
+    let pem = match &options.ca_file_path {
+        Some(path) => {
+            std::fs::read(path).map_err(|error| format!("Cannot read tlsCAFile: {error}"))?
+        }
+        None => AMAZON_CA_BUNDLE.to_vec(),
+    };
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(CertificateDer::pem_slice_iter(&pem).flatten());
+    let config = ClientConfig::builder_with_provider(ring::default_provider().into())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("Cannot prepare TLS: {error}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config).into())
+}
+
+async fn apply_login(options: &mut ClientOptions, auth: &Auth) -> Result<(), String> {
+    match auth {
         Auth::Iam(identity) => {
             options.credential = Some(
                 Credential::builder()
@@ -145,15 +224,12 @@ pub async fn connect(mut options: ClientOptions, profile: &Profile) -> Result<Cl
                     .aws_credential_provider(aws::credentials(identity).await?)
                     .build(),
             );
+            Ok(())
         }
         Auth::Password { username, password } => {
-            set_login(&mut options, username.as_deref(), password.as_deref())?;
+            set_login(options, username.as_deref(), password.as_deref())
         }
     }
-
-    let client = Client::with_options(options).map_err(crate::safe_mongo_error);
-    drop(bundle);
-    client
 }
 
 fn set_login(
@@ -197,21 +273,18 @@ fn apply_defaults(options: &mut ClientOptions) -> bool {
     }
 }
 
-/// The tunnel leads to one server, so the driver must not look for the others.
-async fn use_tunnel(options: &mut ClientOptions, port: u16) -> Result<(), String> {
-    let proxy = tunnel::proxy_to(port)
+async fn use_proxy(options: &mut ClientOptions, route: Route, mode: Mode) -> Result<Proxy, String> {
+    // A forwarded port leads to one server: the driver must not look for others.
+    if let Route::Port(_) = route {
+        options.hosts.truncate(1);
+        options.repl_set_name = None;
+        options.direct_connection = Some(true);
+    }
+    let proxy = Proxy::start(route, mode)
         .await
         .map_err(|error| format!("Cannot use the tunnel: {error}"))?;
-    options.socks5_proxy = Some(
-        Socks5Proxy::builder()
-            .host("127.0.0.1".to_string())
-            .port(proxy)
-            .build(),
-    );
-    options.hosts.truncate(1);
-    options.repl_set_name = None;
-    options.direct_connection = Some(true);
-    Ok(())
+    options.socks5_proxy = Some(proxy.settings());
+    Ok(proxy)
 }
 
 fn write_ca_bundle(options: &mut ClientOptions) -> Result<tempfile::NamedTempFile, String> {
@@ -254,7 +327,7 @@ pub fn explain(profile: &Profile, error: String) -> String {
          role, leave the path out of the ARN: \
          arn:aws:iam::<account>:role/AWSReservedSSO_<name>_<id>."
     } else if error.contains("reports wire version") {
-        "The MongoDB driver needs Amazon DocumentDB 5.0 or later."
+        "This plugin needs Amazon DocumentDB 4.0 or later."
     } else if error.contains("Type: ReplicaSetNoPrimary") {
         // The driver only knows the set once the endpoint has answered.
         "The endpoint answered, but the instance it points to cannot be reached. If your VPN or \
@@ -427,8 +500,9 @@ mod tests {
     fn a_client_opens_with_the_embedded_certificates() {
         run(async {
             let uri = format!("mongodb://user:password@{HOST}");
-            let options = ClientOptions::parse(uri).await.unwrap();
-            connect(options, &with(from_uri())).await.unwrap();
+            open(ClientOptions::parse(uri).await.unwrap(), None)
+                .await
+                .unwrap();
         });
     }
 
@@ -461,8 +535,8 @@ mod tests {
         assert!(explain(&iam, expired.to_string()).contains("aws sso login --profile dev"));
         let instance = "Topology: { Type: ReplicaSetNoPrimary, Set Name: rs0 } tls handshake eof";
         assert!(explain(&with(from_uri()), instance.to_string()).contains("directConnection=true"));
-        let old = "Server at x reports wire version 7, but this version requires at least 9";
-        assert!(explain(&with(from_uri()), old.to_string()).contains("5.0 or later"));
+        let old = "Server at x reports wire version 6, but this version requires at least 9";
+        assert!(explain(&with(from_uri()), old.to_string()).contains("4.0 or later"));
         assert_eq!(explain(&with(from_uri()), "other".to_string()), "other");
     }
 }

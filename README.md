@@ -24,7 +24,7 @@
 
 A [MongoDB](https://www.mongodb.com/) and [Amazon DocumentDB](https://aws.amazon.com/documentdb/) plugin for [Tabularis](https://github.com/debba/tabularis), the lightweight database management tool.
 
-This plugin enables Tabularis to connect to any MongoDB instance, MongoDB Atlas and Amazon DocumentDB 5.0 or later, and provides collection browsing, document-level CRUD, index management, and aggregation pipeline execution through a JSON-RPC 2.0 over stdio interface.
+This plugin enables Tabularis to connect to any MongoDB instance, MongoDB Atlas and Amazon DocumentDB 4.0 or later, and provides collection browsing, document-level CRUD, index management, and aggregation pipeline execution through a JSON-RPC 2.0 over stdio interface.
 
 **Discord** - [Join our discord server](https://discord.com/invite/K2hmhfHRSt) and chat with the maintainers.
 
@@ -159,10 +159,16 @@ instances behind it, add `directConnection=true` to the connection string.
 |---|---|
 | 8.0 | Tested on 8.0.2 with a username and password |
 | 5.0 | Tested on 5.0.0, including IAM |
-| 4.0 and earlier | Not supported by the MongoDB driver this plugin uses |
+| 4.0 | Tested on 4.0.0 with a username and password. See the note below |
+| 3.6 | Not supported |
 | Elastic clusters | Not tested |
 
-The server rejects what an engine version lacks. On 5.0 that includes `$facet`,
+The MongoDB driver no longer accepts the protocol version engine 4.0 reports, although
+the server understands every command this plugin sends. For 4.0 only, the plugin opens
+the encrypted connection itself, checks the certificate, and corrects that number.
+`tlsInsecure`, `tlsAllowInvalidCertificates` and `tlsCertificateKeyFile` are refused there.
+
+The server rejects what an engine version lacks. On 4.0 and 5.0 that includes `$facet`,
 `$merge`, `$unionWith`, `$vectorSearch` and correlated `$lookup`. See
 [Supported MongoDB APIs](https://docs.aws.amazon.com/documentdb/latest/devguide/mongo-apis.html).
 

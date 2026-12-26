@@ -1,5 +1,6 @@
 mod aws;
 mod documentdb;
+mod legacy;
 mod requests;
 mod sessions;
 mod tunnel;
