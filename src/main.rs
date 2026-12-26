@@ -1740,7 +1740,11 @@ fn shell_query_kind(parsed: &ParsedShellQuery) -> &'static str {
     let args = &parsed.args;
     // Arguments go through the parsers the execution uses.
     let is_read = match parsed.operation.as_str() {
-        "find" | "findOne" => is_read_document(args.first()) && is_read_document(args.get(1)),
+        "find" | "findOne" => {
+            is_read_document(args.first())
+                && is_read_document(args.get(1))
+                && !parsed.cursor.sort.as_ref().is_some_and(runs_javascript)
+        }
         "count" | "countDocuments" => is_read_document(args.first()),
         "estimatedDocumentCount" => true,
         "aggregate" => match parse_arg_as_pipeline(args.first()) {
@@ -3420,6 +3424,8 @@ mod tests {
             "unknown",
             &[
                 "db.users.find({\"$where\": \"sleep(1000)\"})",
+                "db.users.find({}).sort({\"$where\": \"1\"})",
+                "db.users.find({}).sort({\"a\": {\"$function\": {\"body\": \"f\"}}})",
                 "db.users.countDocuments({\"$or\": [{\"$where\": \"true\"}]})",
                 "db.users.find({}, {\"x\": {\"$function\": {\"body\": \"f\", \"args\": [], \"lang\": \"js\"}}})",
                 "db.users.aggregate([{\"$group\": {\"_id\": null, \"x\": {\"$accumulator\": {}}}}])",
