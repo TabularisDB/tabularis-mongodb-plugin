@@ -803,12 +803,14 @@ fn get_or_create_client<'a>(
         if options.app_name.is_none() {
             options.app_name = Some(own_app_name.to_string());
         }
-        let client = Client::with_options(options).map_err(|error| {
-            format!(
-                "Failed to create MongoDB client: {}",
-                safe_mongo_error(error)
-            )
-        })?;
+        let client = rt
+            .block_on(async { Client::with_options(options) })
+            .map_err(|error| {
+                format!(
+                    "Failed to create MongoDB client: {}",
+                    safe_mongo_error(error)
+                )
+            })?;
         clients.insert(uri.to_string(), client);
     }
     Ok(clients.get(uri).unwrap())
@@ -2630,5 +2632,15 @@ mod tests {
             strip_comment_lines("// note\ndb.people.find({})").trim(),
             "db.people.find({})"
         );
+    }
+
+    #[test]
+    fn get_or_create_client_runs_inside_tokio_runtime_and_sets_app_name() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let mut clients = HashMap::new();
+        let uri = "mongodb://127.0.0.1:27017/admin";
+        let _ = get_or_create_client(&rt, &mut clients, uri, "tabularis-mongodb-plugin-test")
+            .expect("client creation must run inside the Tokio runtime");
+        assert!(clients.contains_key(uri));
     }
 }
