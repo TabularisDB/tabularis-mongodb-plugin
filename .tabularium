@@ -1,6 +1,6 @@
 {
   "id": "mongodb-atlas",
-  "name": "MongoDB Atlas",
+  "name": "MongoDB",
   "version": "0.2.2",
   "kind": "driver",
   "description": "MongoDB driver with support for Atlas (mongodb+srv) and Amazon DocumentDB",
