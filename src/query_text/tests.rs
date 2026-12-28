@@ -187,3 +187,51 @@ fn numbers_json_cannot_hold_are_errors_instead_of_null() {
         json!({"NaN": 1, "Infinity": 2, "n": 1000.0, "h": 30})
     );
 }
+
+#[test]
+fn a_call_ends_where_its_text_says() {
+    for args in [
+        "{ note: 'a) b' }",
+        r#"{ note: 'say " hi' }"#,
+        r#"{ note: "it's" }"#,
+        r"{ note: 'it\'s) here' }",
+        r"{ name: /\)|[)/]'/ }",
+        "{ a: 1 /* it's ) */ }",
+        "{ a: 1 // it's )\n }",
+        "{ _id: ObjectId('65f0c0ffee0123456789abcd') }",
+        "",
+    ] {
+        let text = format!("{args}).limit(1)");
+        assert_eq!(split_call_args(&text), Some((args, ".limit(1)")), "{args}");
+    }
+    assert_eq!(split_call_args("{ note: 'open) }"), None);
+    assert_eq!(split_call_args("{ a: 1 }"), None);
+}
+
+#[test]
+fn arguments_are_split_only_at_their_own_commas() {
+    assert_eq!(
+        split_top_level_args("{ note: 'a } , { b' }, { note: 1 }"),
+        ["{ note: 'a } , { b' }", "{ note: 1 }"]
+    );
+    assert_eq!(
+        split_top_level_args("{ name: /}, {/ }, /* first, second */ { a: 'è, é' }"),
+        ["{ name: /}, {/ }", "/* first, second */ { a: 'è, é' }"]
+    );
+    assert!(split_top_level_args("  ").is_empty());
+}
+
+#[test]
+fn a_regular_expression_may_follow_a_comment() {
+    assert_eq!(
+        parse("{ a: /* any */ /x/ }"),
+        json!({"a": {"$regularExpression": {"pattern": "x", "options": ""}}})
+    );
+}
+
+#[test]
+fn an_open_comment_is_an_error() {
+    assert!(parse_relaxed("{ a: 1 } /* open")
+        .unwrap_err()
+        .contains("Unterminated comment"));
+}

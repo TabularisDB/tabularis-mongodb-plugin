@@ -13,6 +13,64 @@ pub fn parse_relaxed(text: &str) -> Result<JsonValue, String> {
     json5::from_str::<JsonValue>(&rewritten).map_err(|e| clean_json5_error(&e.to_string()))
 }
 
+/// Splits the text after a call's `(` into its arguments and what follows the
+/// matching `)`. `None` when the call is never closed.
+pub fn split_call_args(text: &str) -> Option<(&str, &str)> {
+    let close = find_top_level(text, ')')?;
+    Some((&text[..close], &text[close + 1..]))
+}
+
+/// Splits the arguments of a call at the commas between them.
+pub fn split_top_level_args(text: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut rest = text;
+    while let Some(comma) = find_top_level(rest, ',') {
+        args.push(rest[..comma].trim().to_string());
+        rest = &rest[comma + 1..];
+    }
+    let last = rest.trim();
+    if !last.is_empty() {
+        args.push(last.to_string());
+    }
+    args
+}
+
+/// The byte position of the first `wanted` outside brackets, strings, comments
+/// and regular expressions. These are recognised as in [`parse_relaxed`]: read
+/// differently, a quote in the text would move the end of an argument.
+fn find_top_level(text: &str, wanted: char) -> Option<usize> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut depth = 0usize;
+    let mut previous = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if starts_comment(&chars, i) {
+            i = comment_end(&chars, i).ok()?;
+            continue;
+        }
+        if matches!(c, '\'' | '"') {
+            i = string_end(&chars, i).ok()?;
+        } else if c == '/' && regex_can_follow(previous) {
+            i = read_regex(&chars, i).ok()?.2;
+        } else {
+            if depth == 0 && c == wanted {
+                return Some(chars[..i].iter().map(|c| c.len_utf8()).sum());
+            }
+            match c {
+                '{' | '[' | '(' => depth += 1,
+                '}' | ']' | ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            i += 1;
+        }
+        if !c.is_whitespace() {
+            previous = Some(c);
+        }
+    }
+    None
+}
+
 fn clean_json5_error(message: &str) -> String {
     // json5 prefixes its position with " --> 1:5"; keep it, drop the noise around it.
     message.lines().next().unwrap_or(message).trim().to_string()
@@ -40,12 +98,11 @@ fn rewrite_shell_syntax(text: &str) -> Result<String, String> {
                 out.extend(&chars[i..end]);
                 i = end;
             }
-            '/' if matches!(chars.get(i + 1), Some('*') | Some('/')) => {
-                let end = comment_end(&chars, i);
-                out.extend(&chars[i..end]);
-                i = end;
+            '/' if starts_comment(&chars, i) => {
+                out.push(' ');
+                i = comment_end(&chars, i)?;
             }
-            '/' if starts_regex_literal(&out) => {
+            '/' if regex_can_follow(out.trim_end().chars().last()) => {
                 let (pattern, options, end) = read_regex(&chars, i)?;
                 out.push_str(
                     &json!({ "$regularExpression": { "pattern": pattern, "options": options } })
@@ -202,17 +259,21 @@ fn number_end(chars: &[char], start: usize) -> usize {
     i
 }
 
+fn starts_comment(chars: &[char], i: usize) -> bool {
+    chars[i] == '/' && matches!(chars.get(i + 1), Some('*' | '/'))
+}
+
 /// The index just after the `//` or `/* */` comment that starts at `start`.
-fn comment_end(chars: &[char], start: usize) -> usize {
+fn comment_end(chars: &[char], start: usize) -> Result<usize, String> {
     if chars[start + 1] == '/' {
-        return (start..chars.len())
+        return Ok((start..chars.len())
             .find(|&j| chars[j] == '\n')
-            .unwrap_or(chars.len());
+            .unwrap_or(chars.len()));
     }
     (start + 2..chars.len().saturating_sub(1))
         .find(|&j| chars[j] == '*' && chars[j + 1] == '/')
         .map(|j| j + 2)
-        .unwrap_or(chars.len())
+        .ok_or_else(|| "Unterminated comment".to_string())
 }
 
 fn skip_spaces(chars: &[char], mut i: usize) -> usize {
@@ -250,12 +311,10 @@ fn read_call_args(chars: &[char], open: usize) -> Result<(String, usize), String
     Err("Missing closing parenthesis".to_string())
 }
 
-/// A `/` starts a regex literal where a value can start: after `:`, `,`, `[` or `(`.
-fn starts_regex_literal(written: &str) -> bool {
-    matches!(
-        written.trim_end().chars().last(),
-        Some(':') | Some(',') | Some('[') | Some('(')
-    )
+/// A `/` starts a regex literal where a value can start: at the beginning or
+/// after `:`, `,`, `[` or `(`.
+fn regex_can_follow(previous: Option<char>) -> bool {
+    matches!(previous, None | Some(':' | ',' | '[' | '('))
 }
 
 /// Reads `/pattern/flags` starting at `start`, and returns the pattern, the flags and the end index.

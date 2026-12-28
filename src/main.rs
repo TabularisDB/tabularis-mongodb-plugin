@@ -12,6 +12,7 @@ use mongodb::{
     options::{AggregateOptions, ClientOptions, FindOptions, ReplaceOptions, UpdateOptions},
     Client,
 };
+use query_text::{split_call_args, split_top_level_args};
 use serde_json::{json, Value as JsonValue};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
@@ -1257,95 +1258,6 @@ fn find_window(page_size: Option<u32>, page: u32, cursor: &CursorModifiers) -> F
             (page, remaining) => page.or(remaining),
         },
     }
-}
-
-/// Splits the text after a call's `(` into its arguments and what follows the
-/// matching `)`. `None` when the call is never closed.
-fn split_call_args(s: &str) -> Option<(&str, &str)> {
-    let mut depth = 0i32;
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for (i, ch) in s.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && in_string {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            in_string = !in_string;
-            continue;
-        }
-        if in_string {
-            continue;
-        }
-        match ch {
-            '{' | '[' | '(' => depth += 1,
-            '}' | ']' => {
-                if depth > 0 {
-                    depth -= 1;
-                }
-            }
-            ')' => {
-                if depth == 0 {
-                    return Some((&s[..i], &s[i + 1..]));
-                }
-                if depth > 0 {
-                    depth -= 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Splits a string at top-level commas (not inside brackets/braces).
-fn split_top_level_args(s: &str) -> Vec<String> {
-    let mut depth = 0i32;
-    let mut start = 0usize;
-    let mut args: Vec<String> = Vec::new();
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for (i, ch) in s.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && in_string {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            in_string = !in_string;
-            continue;
-        }
-        if in_string {
-            continue;
-        }
-        match ch {
-            '{' | '[' | '(' => depth += 1,
-            '}' | ']' | ')' => {
-                if depth > 0 {
-                    depth -= 1;
-                }
-            }
-            ',' if depth == 0 => {
-                args.push(s[start..i].trim().to_string());
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    let last = s[start..].trim().to_string();
-    if !last.is_empty() {
-        args.push(last);
-    }
-    args
 }
 
 /// Parses a JSON object string into a BSON Document.
