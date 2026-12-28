@@ -3555,6 +3555,49 @@ mod tests {
     }
 
     #[test]
+    fn the_shell_syntax_does_not_change_what_is_a_read() {
+        assert_kind(
+            "select",
+            &[
+                "db.users.find({ _id: ObjectId('65f0c0ffee0123456789abcd') })",
+                "db.users.find({ at: { $gte: ISODate('2026-01-01') } }, { name: 1 }).sort({ at: -1 })",
+                "db.users.find({ name: /^ana/i, note: '$where' })",
+                "db.users.countDocuments({ role: 'admin', })",
+                "db.users.aggregate([{ $match: { note: 'use $out, or $merge' } }, { $limit: 5 }])",
+            ],
+        );
+        assert_kind(
+            "write",
+            &[
+                "db.users.aggregate([{ $out: 'copy' }])",
+                "db.users.aggregate([{ $match: { a: /x/ } }, { '$merge': { into: 'copy' } }])",
+                r"db.users.aggregate([{ '$\u006fut': 'copy' }])",
+                "db.users.aggregate([/* { $limit: 1 } */ { $out: 'copy' }])",
+                "db.users.deleteMany({ at: { $lt: ISODate('2026-01-01') } })",
+            ],
+        );
+        assert_kind(
+            "unknown",
+            &[
+                "db.users.find({ $where: 'sleep(1000)' })",
+                "db.users.find({ '$where': 'sleep(1000)' })",
+                r"db.users.find({ '$wh\u0065re': 'sleep(1000)' })",
+                "db.users.find({ /* note */ $where: 'sleep(1000)' })",
+                "db.users.find({ $where: { $code: 'sleep(1000)' } })",
+                "db.users.find({ $or: [{ a: 1 }, { $where: 'sleep(1000)' }] })",
+                // A quote in a string or a regular expression hides nothing.
+                "db.users.find({ a: '\"' }, { $where: 'sleep(1000)' })",
+                "db.users.find({ a: /[\"')]/, $where: 'sleep(1000)' })",
+                "db.users.find({ $expr: { $function: { body: 'f', args: [], lang: 'js' } } })",
+                "db.users.aggregate([{ $facet: { a: [{ $out: 'copy' }] } }])",
+                "db.users.aggregate([{ $lookup: { from: 'b', as: 'c', pipeline: [{ $merge: 'd' }] } }])",
+                "db.users.find({ a: 'x' }); db.users.drop()",
+                "db.users.find({ at: ISODate('nope') })",
+            ],
+        );
+    }
+
+    #[test]
     fn data_changes_are_writes() {
         assert_kind(
             "write",

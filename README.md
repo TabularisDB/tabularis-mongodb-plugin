@@ -255,7 +255,26 @@ db.users.dropIndex("idx_email")
 db.orders.drop()
 ```
 
-Arguments are parsed as strict JSON, so keys and string values need double quotes.
+Arguments are read as the Mongo shell writes them. Keys do not need quotes, strings take
+single or double quotes, and trailing commas, comments and regular expressions such as
+`/^ana/i` are accepted:
+
+```js
+db.orders.find({ _id: ObjectId('65f0c0ffee0123456789abcd') })
+db.orders.find({ status: 'shipped', created_at: { $gte: ISODate('2026-01-01') } })
+```
+
+| Type | Shell syntax | Extended JSON |
+|---|---|---|
+| ObjectId | `ObjectId('...')` | `{"$oid": "..."}` |
+| UUID | `UUID('...')` | `{"$uuid": "..."}` |
+| Date | `ISODate('2026-01-01')`, `new Date('2026-01-01T10:00:00Z')`, `new Date(1767225600000)` | `{"$date": "2026-01-01T00:00:00Z"}` |
+| Int32 | `NumberInt(5)` | `{"$numberInt": "5"}` |
+| Int64 | `NumberLong('5')` | `{"$numberLong": "5"}` |
+| Decimal128 | `NumberDecimal('1.50')` | `{"$numberDecimal": "1.50"}` |
+
+The other Extended JSON types work too. `ISODate` reads a time without a zone as UTC;
+`new Date` needs the zone. A value that cannot be read is an error and nothing is run.
 
 `.sort()`, `.skip()` and `.limit()` can follow a `find(...)`; result pages stay
 inside the window they select. `.toArray()` and `.pretty()` are accepted and change
