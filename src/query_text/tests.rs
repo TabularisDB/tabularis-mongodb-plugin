@@ -120,3 +120,67 @@ fn bad_input_is_an_error_with_a_reason() {
         .unwrap_err()
         .contains("Unterminated regular"));
 }
+
+#[test]
+fn iso_dates_may_leave_out_the_time_the_seconds_or_the_zone() {
+    for (written, read) in [
+        ("2026-01-01", "2026-01-01T00:00:00Z"),
+        ("2026-01-01T10:30", "2026-01-01T10:30:00Z"),
+        ("2026-01-01 10:30:15", "2026-01-01T10:30:15Z"),
+        ("2026-01-01T10:30:15.250", "2026-01-01T10:30:15.250Z"),
+        ("2026-01-01T10:30+02:00", "2026-01-01T10:30:00+02:00"),
+    ] {
+        assert_eq!(
+            parse(&format!("{{ at: ISODate('{written}') }}")),
+            json!({"at": {"$date": read}}),
+            "{written}"
+        );
+    }
+    assert_eq!(
+        parse("{ at: new Date('2026-01-01') }"),
+        json!({"at": {"$date": "2026-01-01T00:00:00Z"}})
+    );
+}
+
+#[test]
+fn a_date_may_be_given_in_milliseconds() {
+    assert_eq!(
+        parse("{ at: new Date(1767225600000) }"),
+        json!({"at": {"$date": {"$numberLong": "1767225600000"}}})
+    );
+}
+
+#[test]
+fn a_local_time_is_refused_because_its_zone_is_unknown() {
+    // JavaScript reads it in the time zone of the shell, ISODate in UTC.
+    assert!(parse_relaxed("{ at: new Date('2026-01-01T10:00:00') }")
+        .unwrap_err()
+        .contains("time zone"));
+}
+
+#[test]
+fn unreadable_dates_are_errors() {
+    for date in [
+        "'yesterday'",
+        "'2026-02-30'",
+        "'2026-01'",
+        "'1767225600000'",
+        "1.5",
+        "''",
+    ] {
+        let error = parse_relaxed(&format!("{{ at: ISODate({date}) }}")).unwrap_err();
+        assert!(error.contains("not a valid date"), "{date}: {error}");
+    }
+}
+
+#[test]
+fn numbers_json_cannot_hold_are_errors_instead_of_null() {
+    for number in ["NaN", "Infinity", "-Infinity", "1e999", "-1e+999"] {
+        let error = parse_relaxed(&format!("{{ n: {{ $ne: {number} }} }}")).unwrap_err();
+        assert!(error.contains("$numberDouble"), "{number}: {error}");
+    }
+    assert_eq!(
+        parse("{ NaN: 1, Infinity: 2, n: 1e3, h: 0x1e }"),
+        json!({"NaN": 1, "Infinity": 2, "n": 1000.0, "h": 30})
+    );
+}

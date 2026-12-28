@@ -72,8 +72,18 @@ fn rewrite_shell_syntax(text: &str) -> Result<String, String> {
                     i = after;
                     continue;
                 }
+                if chars.get(after) != Some(&':') {
+                    check_finite(&name)?;
+                }
                 out.push_str(&name);
                 i = name_end;
+            }
+            '0'..='9' | '.' => {
+                let end = number_end(&chars, i);
+                let number: String = chars[i..end].iter().collect();
+                check_finite(&number)?;
+                out.push_str(&number);
+                i = end;
             }
             _ => {
                 out.push(c);
@@ -122,13 +132,74 @@ impl Helper {
         Ok(match self {
             Self::ObjectId => json!({ "$oid": text }),
             Self::Uuid => json!({ "$uuid": text }),
-            Self::Date => json!({ "$date": text }),
+            Self::Date => match &value {
+                JsonValue::Number(millis) if millis.is_i64() => {
+                    json!({ "$date": { "$numberLong": text } })
+                }
+                JsonValue::String(_) => json!({ "$date": complete_date(name, &text)? }),
+                _ => return Err(format!("{name}({arg}) is not a valid date")),
+            },
             Self::NumberLong => json!({ "$numberLong": text }),
             Self::NumberDecimal => json!({ "$numberDecimal": text }),
             Self::NumberInt => value,
         }
         .to_string())
     }
+}
+
+/// Completes a date the shell accepts, such as `2026-01-01`, to the full form
+/// Extended JSON needs.
+fn complete_date(name: &str, text: &str) -> Result<String, String> {
+    let (day, time) = text.split_once(['T', ' ']).unwrap_or((text, "00:00:00Z"));
+    let (clock, zone) = time.split_at(time.find(['Z', '+', '-']).unwrap_or(time.len()));
+    let zone = match zone {
+        // `ISODate` reads it as UTC, `new Date` in the local time of the shell.
+        "" if name == "Date" => {
+            return Err(format!(
+                "{name}('{text}') needs a time zone, e.g. '{text}Z' for UTC"
+            ));
+        }
+        "" => "Z",
+        zone => zone,
+    };
+    let seconds = if clock.len() == "00:00".len() {
+        ":00"
+    } else {
+        ""
+    };
+    let date = format!("{day}T{clock}{seconds}{zone}");
+    match bson::DateTime::parse_rfc3339_str(&date) {
+        Ok(_) => Ok(date),
+        Err(_) => Err(format!("{name}('{text}') is not a valid date")),
+    }
+}
+
+/// Refuses a number JSON cannot hold, which would otherwise be read as `null`.
+fn check_finite(number: &str) -> Result<(), String> {
+    match number.parse::<f64>() {
+        Ok(value) if !value.is_finite() => Err(format!(
+            "{number} is not supported here. Write {{ $numberDouble: 'Infinity' }}, \
+             '-Infinity' or 'NaN'"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The index just after the number that starts at `start`.
+fn number_end(chars: &[char], start: usize) -> usize {
+    let is_hex = matches!(chars.get(start + 1), Some('x' | 'X'));
+    let mut i = start;
+    while i < chars.len() {
+        let is_exponent_sign = matches!(chars[i], '+' | '-')
+            && !is_hex
+            && i > start
+            && matches!(chars[i - 1], 'e' | 'E');
+        if !is_word_char(chars[i]) && chars[i] != '.' && !is_exponent_sign {
+            break;
+        }
+        i += 1;
+    }
+    i
 }
 
 /// The index just after the `//` or `/* */` comment that starts at `start`.

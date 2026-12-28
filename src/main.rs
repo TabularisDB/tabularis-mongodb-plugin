@@ -1355,7 +1355,7 @@ fn parse_filter_str(s: &str) -> Result<Document, String> {
         return Ok(doc! {});
     }
     let json_val = query_text::parse_relaxed(s).map_err(|e| format!("Invalid filter: {}", e))?;
-    match query_value_to_bson(&json_val) {
+    match query_value_to_bson(&json_val)? {
         Bson::Document(doc) => Ok(doc),
         _ => Err("Filter must be a query document, e.g. { status: 'active' }".to_string()),
     }
@@ -1371,7 +1371,7 @@ fn parse_pipeline_str(s: &str) -> Result<Vec<Document>, String> {
     match json_val {
         JsonValue::Array(arr) => arr
             .iter()
-            .map(|item| match query_value_to_bson(item) {
+            .map(|item| match query_value_to_bson(item)? {
                 Bson::Document(doc) => Ok(doc),
                 _ => Err("Pipeline stage must be a JSON object".to_string()),
             })
@@ -2491,31 +2491,52 @@ fn json_to_bson(val: &JsonValue) -> Bson {
     }
 }
 
-/// Reads an Extended JSON wrapper (`{"$oid": ...}`, `{"$date": ...}`, `{"$uuid": ...}`...)
-/// back into the BSON value it stands for. Plain objects return `None`.
-fn extended_json_to_bson(obj: &serde_json::Map<String, JsonValue>) -> Option<Bson> {
-    if !obj.keys().any(|key| key.starts_with('$')) {
-        return None;
-    }
-    match Bson::try_from(JsonValue::Object(obj.clone())) {
-        Ok(Bson::Document(_)) | Err(_) => None,
-        Ok(value) => Some(value),
-    }
-}
+/// Keys that mark an object as an Extended JSON value. None of them is also a
+/// query or aggregation operator.
+const EXTENDED_JSON_KEYS: [&str; 16] = [
+    "$oid",
+    "$symbol",
+    "$regularExpression",
+    "$numberInt",
+    "$numberLong",
+    "$numberDouble",
+    "$numberDecimal",
+    "$binary",
+    "$uuid",
+    "$code",
+    "$timestamp",
+    "$date",
+    "$minKey",
+    "$maxKey",
+    "$dbPointer",
+    "$undefined",
+];
 
 /// Converts a value written in a query to BSON. Unlike [`json_to_bson`], which
-/// reads the values the host sends for a record, it understands Extended JSON.
-fn query_value_to_bson(val: &JsonValue) -> Bson {
+/// reads the values the host sends for a record, it understands Extended JSON
+/// (`{"$oid": ...}`, `{"$date": ...}`, `{"$uuid": ...}`...).
+///
+/// A value it cannot read is an error. Kept as a document, a mistyped date in
+/// `deleteMany({ at: { $ne: ... } })` would match nearly every record.
+fn query_value_to_bson(val: &JsonValue) -> Result<Bson, String> {
     match val {
-        JsonValue::Array(arr) => Bson::Array(arr.iter().map(query_value_to_bson).collect()),
-        JsonValue::Object(obj) => extended_json_to_bson(obj).unwrap_or_else(|| {
-            Bson::Document(
-                obj.iter()
-                    .map(|(k, v)| (k.clone(), query_value_to_bson(v)))
-                    .collect(),
-            )
-        }),
-        scalar => json_to_bson(scalar),
+        JsonValue::Array(arr) => arr
+            .iter()
+            .map(query_value_to_bson)
+            .collect::<Result<_, _>>()
+            .map(Bson::Array),
+        JsonValue::Object(obj) => {
+            if EXTENDED_JSON_KEYS.iter().any(|key| obj.contains_key(*key)) {
+                return Bson::try_from(val.clone()).map_err(|e| {
+                    format!("'{}' is not a valid value: {e}", excerpt(&val.to_string()))
+                });
+            }
+            obj.iter()
+                .map(|(k, v)| Ok((k.clone(), query_value_to_bson(v)?)))
+                .collect::<Result<_, String>>()
+                .map(Bson::Document)
+        }
+        scalar => Ok(json_to_bson(scalar)),
     }
 }
 
@@ -2710,10 +2731,51 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_values_are_errors_instead_of_documents() {
+        for value in [
+            "ObjectId('nope')",
+            "UUID('nope')",
+            "ISODate('nope')",
+            "NumberLong('nope')",
+            "NumberDecimal('nope')",
+            r#"{"$oid": "nope"}"#,
+            r#"{"$date": "2026-01-01"}"#,
+            r#"{"$oid": "65f0c0ffee0123456789abcd", "other": 1}"#,
+        ] {
+            // As a document, this filter would match nearly every record.
+            let filter = format!("{{ at: {{ $ne: {value} }} }}");
+            assert!(parse_filter_str(&filter).is_err(), "{filter}");
+            let pipeline = format!("[{{ $match: {filter} }}]");
+            assert!(parse_pipeline_str(&pipeline).is_err(), "{pipeline}");
+        }
+    }
+
+    #[test]
+    fn query_operators_are_not_taken_for_extended_json() {
+        assert_eq!(
+            parse_filter_str("{ name: { $regex: '^a', $options: 'i' }, n: { $type: 'int' } }")
+                .unwrap(),
+            doc! { "name": { "$regex": "^a", "$options": "i" }, "n": { "$type": "int" } }
+        );
+        assert_eq!(
+            parse_filter_str(
+                "{ owner: { $ref: 'users', $id: ObjectId('65f0c0ffee0123456789abcd') } }"
+            )
+            .unwrap()
+            .get_document("owner")
+            .unwrap()
+            .get_object_id("$id")
+            .unwrap()
+            .to_hex(),
+            "65f0c0ffee0123456789abcd"
+        );
+    }
+
+    #[test]
     fn a_plain_object_with_dollar_free_keys_stays_a_document() {
         let value = json!({ "a": 1, "b": { "c": "d" } });
 
-        assert!(matches!(query_value_to_bson(&value), Bson::Document(_)));
+        assert!(matches!(query_value_to_bson(&value), Ok(Bson::Document(_))));
     }
 
     #[test]
