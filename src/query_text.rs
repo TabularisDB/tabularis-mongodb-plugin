@@ -124,7 +124,7 @@ fn rewrite_shell_syntax(text: &str) -> Result<String, String> {
                         continue;
                     }
                 }
-                if name == "new" {
+                if name == "new" && starts_helper_call(&chars, after) {
                     // `new Date(...)`: drop the keyword and let `Date(...)` take over.
                     i = after;
                     continue;
@@ -149,6 +149,15 @@ fn rewrite_shell_syntax(text: &str) -> Result<String, String> {
         }
     }
     Ok(out)
+}
+
+/// Whether a helper such as `Date(...)` starts at `i`.
+fn starts_helper_call(chars: &[char], i: usize) -> bool {
+    let end = (i..chars.len())
+        .find(|&j| !is_word_char(chars[j]))
+        .unwrap_or(chars.len());
+    let name: String = chars[i..end].iter().collect();
+    Helper::from_name(&name).is_some() && chars.get(skip_spaces(chars, end)) == Some(&'(')
 }
 
 enum Helper {

@@ -235,3 +235,12 @@ fn an_open_comment_is_an_error() {
         .unwrap_err()
         .contains("Unterminated comment"));
 }
+
+#[test]
+fn new_is_dropped_only_before_a_helper() {
+    assert_eq!(
+        parse("{ new: 1, id: new ObjectId('65f0c0ffee0123456789abcd') }"),
+        json!({"new": 1, "id": {"$oid": "65f0c0ffee0123456789abcd"}})
+    );
+    assert!(parse_relaxed("{ a: new 1 }").is_err());
+}
