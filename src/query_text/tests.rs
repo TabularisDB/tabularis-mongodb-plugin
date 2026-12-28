@@ -62,7 +62,10 @@ fn number_helpers() {
         parse("{ n: NumberLong(5) }"),
         json!({"n": {"$numberLong": "5"}})
     );
-    assert_eq!(parse("{ n: NumberInt(5) }"), json!({"n": 5}));
+    assert_eq!(
+        parse("{ a: NumberInt(5), b: NumberInt('5') }"),
+        json!({"a": {"$numberInt": "5"}, "b": {"$numberInt": "5"}})
+    );
     assert_eq!(
         parse("{ p: NumberDecimal('1.50') }"),
         json!({"p": {"$numberDecimal": "1.50"}})

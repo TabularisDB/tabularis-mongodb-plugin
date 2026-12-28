@@ -141,7 +141,7 @@ impl Helper {
             },
             Self::NumberLong => json!({ "$numberLong": text }),
             Self::NumberDecimal => json!({ "$numberDecimal": text }),
-            Self::NumberInt => value,
+            Self::NumberInt => json!({ "$numberInt": text }),
         }
         .to_string())
     }

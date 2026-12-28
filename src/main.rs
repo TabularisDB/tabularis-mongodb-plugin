@@ -2751,6 +2751,16 @@ mod tests {
     }
 
     #[test]
+    fn number_helpers_keep_the_type_they_name() {
+        assert_eq!(
+            parse_filter_str("{ i: NumberInt(5), t: NumberInt('5'), l: NumberLong(5), n: 5 }")
+                .unwrap(),
+            doc! { "i": 5_i32, "t": 5_i32, "l": 5_i64, "n": 5_i64 }
+        );
+        assert!(parse_filter_str("{ n: NumberInt(5000000000) }").is_err());
+    }
+
+    #[test]
     fn query_operators_are_not_taken_for_extended_json() {
         assert_eq!(
             parse_filter_str("{ name: { $regex: '^a', $options: 'i' }, n: { $type: 'int' } }")
