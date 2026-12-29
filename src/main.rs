@@ -1,6 +1,7 @@
 mod aws;
 mod documentdb;
 mod legacy;
+mod query_text;
 mod requests;
 mod sessions;
 mod tunnel;
@@ -11,6 +12,7 @@ use mongodb::{
     options::{AggregateOptions, ClientOptions, FindOptions, ReplaceOptions, UpdateOptions},
     Client,
 };
+use query_text::{split_call_args, split_top_level_args};
 use serde_json::{json, Value as JsonValue};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
@@ -1258,106 +1260,16 @@ fn find_window(page_size: Option<u32>, page: u32, cursor: &CursorModifiers) -> F
     }
 }
 
-/// Splits the text after a call's `(` into its arguments and what follows the
-/// matching `)`. `None` when the call is never closed.
-fn split_call_args(s: &str) -> Option<(&str, &str)> {
-    let mut depth = 0i32;
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for (i, ch) in s.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && in_string {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            in_string = !in_string;
-            continue;
-        }
-        if in_string {
-            continue;
-        }
-        match ch {
-            '{' | '[' | '(' => depth += 1,
-            '}' | ']' => {
-                if depth > 0 {
-                    depth -= 1;
-                }
-            }
-            ')' => {
-                if depth == 0 {
-                    return Some((&s[..i], &s[i + 1..]));
-                }
-                if depth > 0 {
-                    depth -= 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Splits a string at top-level commas (not inside brackets/braces).
-fn split_top_level_args(s: &str) -> Vec<String> {
-    let mut depth = 0i32;
-    let mut start = 0usize;
-    let mut args: Vec<String> = Vec::new();
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for (i, ch) in s.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && in_string {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            in_string = !in_string;
-            continue;
-        }
-        if in_string {
-            continue;
-        }
-        match ch {
-            '{' | '[' | '(' => depth += 1,
-            '}' | ']' | ')' => {
-                if depth > 0 {
-                    depth -= 1;
-                }
-            }
-            ',' if depth == 0 => {
-                args.push(s[start..i].trim().to_string());
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    let last = s[start..].trim().to_string();
-    if !last.is_empty() {
-        args.push(last);
-    }
-    args
-}
-
 /// Parses a JSON object string into a BSON Document.
 fn parse_filter_str(s: &str) -> Result<Document, String> {
     let s = s.trim();
     if s.is_empty() || s == "{}" {
         return Ok(doc! {});
     }
-    let json_val: JsonValue =
-        serde_json::from_str(s).map_err(|e| format!("Invalid filter JSON: {}", e))?;
-    match json_to_bson(&json_val) {
+    let json_val = query_text::parse_relaxed(s).map_err(|e| format!("Invalid filter: {}", e))?;
+    match query_value_to_bson(&json_val)? {
         Bson::Document(doc) => Ok(doc),
-        _ => Err("Filter must be a JSON object".to_string()),
+        _ => Err("Filter must be a query document, e.g. { status: 'active' }".to_string()),
     }
 }
 
@@ -1367,12 +1279,11 @@ fn parse_pipeline_str(s: &str) -> Result<Vec<Document>, String> {
     if s.is_empty() {
         return Ok(vec![]);
     }
-    let json_val: JsonValue =
-        serde_json::from_str(s).map_err(|e| format!("Invalid pipeline JSON: {}", e))?;
+    let json_val = query_text::parse_relaxed(s).map_err(|e| format!("Invalid pipeline: {}", e))?;
     match json_val {
         JsonValue::Array(arr) => arr
             .iter()
-            .map(|item| match json_to_bson(item) {
+            .map(|item| match query_value_to_bson(item)? {
                 Bson::Document(doc) => Ok(doc),
                 _ => Err("Pipeline stage must be a JSON object".to_string()),
             })
@@ -2492,6 +2403,55 @@ fn json_to_bson(val: &JsonValue) -> Bson {
     }
 }
 
+/// Keys that mark an object as an Extended JSON value. None of them is also a
+/// query or aggregation operator.
+const EXTENDED_JSON_KEYS: [&str; 16] = [
+    "$oid",
+    "$symbol",
+    "$regularExpression",
+    "$numberInt",
+    "$numberLong",
+    "$numberDouble",
+    "$numberDecimal",
+    "$binary",
+    "$uuid",
+    "$code",
+    "$timestamp",
+    "$date",
+    "$minKey",
+    "$maxKey",
+    "$dbPointer",
+    "$undefined",
+];
+
+/// Converts a value written in a query to BSON. Unlike [`json_to_bson`], which
+/// reads the values the host sends for a record, it understands Extended JSON
+/// (`{"$oid": ...}`, `{"$date": ...}`, `{"$uuid": ...}`...).
+///
+/// A value it cannot read is an error. Kept as a document, a mistyped date in
+/// `deleteMany({ at: { $ne: ... } })` would match nearly every record.
+fn query_value_to_bson(val: &JsonValue) -> Result<Bson, String> {
+    match val {
+        JsonValue::Array(arr) => arr
+            .iter()
+            .map(query_value_to_bson)
+            .collect::<Result<_, _>>()
+            .map(Bson::Array),
+        JsonValue::Object(obj) => {
+            if EXTENDED_JSON_KEYS.iter().any(|key| obj.contains_key(*key)) {
+                return Bson::try_from(val.clone()).map_err(|e| {
+                    format!("'{}' is not a valid value: {e}", excerpt(&val.to_string()))
+                });
+            }
+            obj.iter()
+                .map(|(k, v)| Ok((k.clone(), query_value_to_bson(v)?)))
+                .collect::<Result<_, String>>()
+                .map(Bson::Document)
+        }
+        scalar => Ok(json_to_bson(scalar)),
+    }
+}
+
 /// Converts a JSON `_id` value to a BSON value, trying ObjectId first.
 fn parse_bson_id(val: &JsonValue) -> Bson {
     if let JsonValue::String(s) = val {
@@ -2649,6 +2609,95 @@ mod tests {
             parse_sql_from_clause("SELECT * FROM plans"),
             Some("plans".to_string())
         );
+    }
+
+    #[test]
+    fn extended_json_values_in_a_query_become_bson() {
+        let uuid = bson::Uuid::parse_str("00f5cca7-0987-4c5f-87d4-5671e95697c8").unwrap();
+        let oid = bson::oid::ObjectId::parse_str("65f0c0ffee0123456789abcd").unwrap();
+        let date = bson::DateTime::from_millis(1_777_068_224_845);
+
+        assert_eq!(
+            parse_filter_str(
+                r#"{
+                    "_id": {"$oid": "65f0c0ffee0123456789abcd"},
+                    "owners": {"$in": [{"$uuid": "00f5cca7-0987-4c5f-87d4-5671e95697c8"}]},
+                    "at": {"$gt": {"$date": "2026-04-24T22:03:44.845Z"}}
+                }"#
+            )
+            .unwrap(),
+            doc! { "_id": oid, "owners": { "$in": [uuid] }, "at": { "$gt": date } }
+        );
+    }
+
+    #[test]
+    fn shell_find_filters_accept_the_relaxed_syntax() {
+        let parsed = parse_shell_query("db.plans.find({ status: 'active' })")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            parse_arg_as_doc(parsed.args.first()).unwrap(),
+            doc! { "status": "active" }
+        );
+    }
+
+    #[test]
+    fn unreadable_values_are_errors_instead_of_documents() {
+        for value in [
+            "ObjectId('nope')",
+            "UUID('nope')",
+            "ISODate('nope')",
+            "NumberLong('nope')",
+            "NumberDecimal('nope')",
+            r#"{"$oid": "nope"}"#,
+            r#"{"$date": "2026-01-01"}"#,
+            r#"{"$oid": "65f0c0ffee0123456789abcd", "other": 1}"#,
+        ] {
+            // As a document, this filter would match nearly every record.
+            let filter = format!("{{ at: {{ $ne: {value} }} }}");
+            assert!(parse_filter_str(&filter).is_err(), "{filter}");
+            let pipeline = format!("[{{ $match: {filter} }}]");
+            assert!(parse_pipeline_str(&pipeline).is_err(), "{pipeline}");
+        }
+    }
+
+    #[test]
+    fn number_helpers_keep_the_type_they_name() {
+        assert_eq!(
+            parse_filter_str("{ i: NumberInt(5), t: NumberInt('5'), l: NumberLong(5), n: 5 }")
+                .unwrap(),
+            doc! { "i": 5_i32, "t": 5_i32, "l": 5_i64, "n": 5_i64 }
+        );
+        assert!(parse_filter_str("{ n: NumberInt(5000000000) }").is_err());
+    }
+
+    #[test]
+    fn query_operators_are_not_taken_for_extended_json() {
+        assert_eq!(
+            parse_filter_str("{ name: { $regex: '^a', $options: 'i' }, n: { $type: 'int' } }")
+                .unwrap(),
+            doc! { "name": { "$regex": "^a", "$options": "i" }, "n": { "$type": "int" } }
+        );
+        assert_eq!(
+            parse_filter_str(
+                "{ owner: { $ref: 'users', $id: ObjectId('65f0c0ffee0123456789abcd') } }"
+            )
+            .unwrap()
+            .get_document("owner")
+            .unwrap()
+            .get_object_id("$id")
+            .unwrap()
+            .to_hex(),
+            "65f0c0ffee0123456789abcd"
+        );
+    }
+
+    #[test]
+    fn a_plain_object_with_dollar_free_keys_stays_a_document() {
+        let value = json!({ "a": 1, "b": { "c": "d" } });
+
+        assert!(matches!(query_value_to_bson(&value), Ok(Bson::Document(_))));
     }
 
     #[test]
@@ -3432,6 +3481,7 @@ mod tests {
             "select",
             &[
                 "db.users.find()",
+                "db.users.find({ status: 'active' })",
                 "db.users.find({\"age\": {\"$gt\": 18}}, {\"name\": 1}).sort({\"age\": -1}).limit(5);",
                 "// who is active\ndb.users.find({\"active\": true})",
                 "db.users.findOne({\"note\": \"$out\"})",
@@ -3505,6 +3555,49 @@ mod tests {
     }
 
     #[test]
+    fn the_shell_syntax_does_not_change_what_is_a_read() {
+        assert_kind(
+            "select",
+            &[
+                "db.users.find({ _id: ObjectId('65f0c0ffee0123456789abcd') })",
+                "db.users.find({ at: { $gte: ISODate('2026-01-01') } }, { name: 1 }).sort({ at: -1 })",
+                "db.users.find({ name: /^ana/i, note: '$where' })",
+                "db.users.countDocuments({ role: 'admin', })",
+                "db.users.aggregate([{ $match: { note: 'use $out, or $merge' } }, { $limit: 5 }])",
+            ],
+        );
+        assert_kind(
+            "write",
+            &[
+                "db.users.aggregate([{ $out: 'copy' }])",
+                "db.users.aggregate([{ $match: { a: /x/ } }, { '$merge': { into: 'copy' } }])",
+                r"db.users.aggregate([{ '$\u006fut': 'copy' }])",
+                "db.users.aggregate([/* { $limit: 1 } */ { $out: 'copy' }])",
+                "db.users.deleteMany({ at: { $lt: ISODate('2026-01-01') } })",
+            ],
+        );
+        assert_kind(
+            "unknown",
+            &[
+                "db.users.find({ $where: 'sleep(1000)' })",
+                "db.users.find({ '$where': 'sleep(1000)' })",
+                r"db.users.find({ '$wh\u0065re': 'sleep(1000)' })",
+                "db.users.find({ /* note */ $where: 'sleep(1000)' })",
+                "db.users.find({ $where: { $code: 'sleep(1000)' } })",
+                "db.users.find({ $or: [{ a: 1 }, { $where: 'sleep(1000)' }] })",
+                // A quote in a string or a regular expression hides nothing.
+                "db.users.find({ a: '\"' }, { $where: 'sleep(1000)' })",
+                "db.users.find({ a: /[\"')]/, $where: 'sleep(1000)' })",
+                "db.users.find({ $expr: { $function: { body: 'f', args: [], lang: 'js' } } })",
+                "db.users.aggregate([{ $facet: { a: [{ $out: 'copy' }] } }])",
+                "db.users.aggregate([{ $lookup: { from: 'b', as: 'c', pipeline: [{ $merge: 'd' }] } }])",
+                "db.users.find({ a: 'x' }); db.users.drop()",
+                "db.users.find({ at: ISODate('nope') })",
+            ],
+        );
+    }
+
+    #[test]
     fn data_changes_are_writes() {
         assert_kind(
             "write",
@@ -3542,7 +3635,7 @@ mod tests {
                 "",
                 "// only a comment",
                 "db.users.find({}); db.users.drop()",
-                "db.users.find({a: 1})",
+                "db.users.find({a: })",
                 "db.users.find([])",
                 "db.users.find({}",
                 "db.users.aggregate({})",
